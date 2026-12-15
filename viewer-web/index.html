@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=no" />
+  <title>AegisDesk — Zero-Knowledge Remote Control</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Clutter-Free Home Screen (Strictly 4 Core Elements) -->
+  <main id="home-screen" class="home-shell">
+    <section class="home-card">
+      <header class="brand-row">
+        <span class="brand-title">AegisDesk</span>
+        <!-- Element 4: Connection / Encryption Status Badge -->
+        <span id="status-badge" class="status-badge status-ready">Noise_XX E2EE Ready</span>
+      </header>
+
+      <!-- Element 1: Your 9-digit Device ID + Copy Button -->
+      <div class="block">
+        <label class="label">Your Device ID</label>
+        <div class="id-row">
+          <code id="my-device-id" class="device-id">--- --- ---</code>
+          <button id="copy-id-btn" class="btn-secondary" type="button">Copy</button>
+        </div>
+      </div>
+
+      <!-- Element 2: Remote ID Input + Connect Button -->
+      <form id="connect-form" class="block">
+        <label class="label" for="remote-id-input">Remote ID</label>
+        <div class="connect-row">
+          <input id="remote-id-input" class="input-primary" type="text" placeholder="e.g. 482-910-337 or ws://127.0.0.1:9001" autocomplete="off" required />
+          <button id="connect-btn" class="btn-primary" type="submit">Connect</button>
+        </div>
+      </form>
+
+      <!-- Element 3: Recent Trusted Devices List -->
+      <div class="block">
+        <label class="label">Recent Trusted Devices</label>
+        <ul id="trusted-list" class="trusted-list">
+          <li class="empty-hint">No trusted devices yet. Verified fingerprints appear here after connection.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- PIN / Fingerprint Verification Modal -->
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2>Verify Host &amp; Authenticate</h2>
+      <p class="fp-line">Host Ed25519 Fingerprint: <code id="peer-fp-display">...</code></p>
+      <p class="fp-line">Verification Code (SAS): <strong id="sas-display">----</strong></p>
+      <form id="auth-form">
+        <label class="label" for="pin-input">One-Time PIN (or Password)</label>
+        <input id="pin-input" class="input-primary" type="password" placeholder="Enter host session PIN" autocomplete="off" required />
+        <label class="label" for="totp-input">TOTP 2FA (Unattended Mode Only)</label>
+        <input id="totp-input" class="input-primary" type="text" placeholder="Optional 6-digit code" autocomplete="off" />
+        <div class="modal-actions">
+          <button id="auth-cancel-btn" class="btn-secondary" type="button">Cancel</button>
+          <button class="btn-primary" type="submit">Authorize Session</button>
+        </div>
+      </form>
+      <p id="auth-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- Active Remote Session Viewport -->
+  <section id="session-view" class="session-view hidden">
+    <!-- Auto-Hiding Minimal Top Pill Toolbar -->
+    <div id="pill-trigger" class="pill-trigger"></div>
+    <nav id="session-pill" class="session-pill">
+      <button id="btn-monitor" class="pill-btn" type="button" title="Switch Monitor">Monitor 1</button>
+      <button id="btn-lowspec" class="pill-btn" type="button" title="Toggle Low-Spec / Office Mode">Low-Spec: Off</button>
+      <button id="btn-viewonly" class="pill-btn" type="button" title="Toggle View-Only">Control: On</button>
+      <button id="btn-trackpad" class="pill-btn" type="button" title="Tablet Touch-to-Trackpad">Trackpad: Off</button>
+      <button id="btn-vkbd" class="pill-btn" type="button" title="Toggle Virtual Keyboard">Keyboard</button>
+      <button id="btn-clipboard" class="pill-btn" type="button" title="Send Clipboard">Clipboard</button>
+      <button id="btn-file" class="pill-btn" type="button" title="Send File (Chunked SHA-256)">File</button>
+      <button id="btn-disconnect" class="pill-btn pill-danger" type="button">Disconnect</button>
+    </nav>
+
+    <div id="viewport-stage" class="viewport-stage">
+      <canvas id="desktop-canvas" width="1280" height="720"></canvas>
+    </div>
+
+    <input id="vkbd-bridge" class="vkbd-hidden" type="text" autocomplete="off" autocapitalize="off" />
+    <input id="file-picker" class="vkbd-hidden" type="file" />
+    <div id="toast-bar" class="toast hidden"></div>
+  </section>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

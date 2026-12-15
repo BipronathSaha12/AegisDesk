@@ -1,0 +1,23 @@
+# Build outputs & Rust target artifacts
+/host-rust/target/
+**/target/
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+
+# Runtime identity keys, inbox transfers, and local audit logs (NEVER commit)
+.aegisdesk/
+**/.aegisdesk/
+
+# Node / Web artifacts
+node_modules/
+**/node_modules/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
