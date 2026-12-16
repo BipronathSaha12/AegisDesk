@@ -23,7 +23,7 @@ import (
 
 func main() {
 	httpAddr := flag.String("http-addr", ":8080", "Signaling & WS relay listen address")
-	udpRelayAddr := flag.String("udp-relay-addr", ":3479", "Zero-knowledge UDP relay listen address")
+	udpRelayAddr := flag.String("udp-relay-addr", ":3479", "Encrypted UDP relay listen address")
 	stunAddr := flag.String("stun-addr", ":3478", "STUN UDP endpoint reflector listen address")
 	tlsCert := flag.String("tls-cert", os.Getenv("AEGIS_TLS_CERT"), "TLS certificate PEM path for native wss:// / https://")
 	tlsKey := flag.String("tls-key", os.Getenv("AEGIS_TLS_KEY"), "TLS private key PEM path for native wss:// / https://")
@@ -104,7 +104,7 @@ func main() {
 		_ = stunRef.Serve()
 	}()
 	go func() {
-		log.Printf("Zero-knowledge UDP relay listening on %s", udpRel.LocalAddr())
+		log.Printf("Encrypted UDP relay listening on %s", udpRel.LocalAddr())
 		_ = udpRel.Serve()
 	}()
 	go func() {

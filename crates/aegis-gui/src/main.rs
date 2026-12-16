@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 640.0])
             .with_min_inner_size([520.0, 480.0])
-            .with_title("AegisDesk — Zero-Knowledge Remote Control"),
+            .with_title("AegisDesk — Remote Desktop Control"),
         ..Default::default()
     };
 

@@ -1,6 +1,6 @@
-# AegisDesk — Lightweight, Zero-Knowledge Remote Desktop Control System
+# AegisDesk — Lightweight Remote Desktop Control System
 
-AegisDesk is a CPU-first, cross-platform remote desktop architecture engineered for low-spec hardware (e.g., Intel Core i3, 8 GB RAM, integrated graphics, `< 50 MB` host agent RAM target) with true end-to-end encryption (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), zero-knowledge Go signaling/relay, a native pure-Rust desktop GUI (`eframe`/`egui` + `tray-icon`), and a zero-install HTML5 Canvas web viewer.
+AegisDesk is a CPU-first, cross-platform remote desktop architecture engineered for low-spec hardware (e.g., Intel Core i3, 8 GB RAM, integrated graphics, `< 50 MB` host agent RAM target) with true end-to-end encryption (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), an encrypted Go signaling/relay server, a native pure-Rust desktop GUI (`eframe`/`egui` + `tray-icon`), and a zero-install HTML5 Canvas web viewer.
 
 ## Deliverables & Documentation
 
@@ -16,7 +16,7 @@ AegisDesk is a CPU-first, cross-platform remote desktop architecture engineered 
 │   ├── aegis-core/                 # Shared Noise_XX, Argon2id/TOTP, DPAPI, AEGIS-WP/1, 64x64 tile engine, audit log, file transfer
 │   ├── aegis-host-agent/           # Headless host daemon & Windows Service (<50MB RAM), DXGI/GDI/X11/macOS capture & input, Local IPC
 │   └── aegis-gui/                  # Native pure-Rust desktop GUI (eframe/egui + tray-icon + rfd + arboard + QUIC/WS viewer)
-├── server-go/                      # Stateless Go signaling, STUN reflector, Redis backing, Prometheus /metrics, zero-knowledge relay
+├── server-go/                      # Stateless Go signaling, STUN reflector, Redis backing, Prometheus /metrics, encrypted relay
 ├── viewer-web/                     # Zero-install HTML5 Canvas + pure-JS Noise_XX web & tablet viewer
 ├── proto/                          # Binary wire spec + C99 header
 └── docs/                           # Architecture, threat model & verification checklist
@@ -40,7 +40,7 @@ python -m http.server 3000
 ```
 Open `http://localhost:3000` and connect to `ws://127.0.0.1:9001` (Direct mode) or via `server-go`.
 
-### 3. Optional: Go Signaling & Zero-Knowledge Relay (`server-go/`, Go 1.22+)
+### 3. Optional: Go Signaling & Encrypted Relay (`server-go/`, Go 1.22+)
 ```powershell
 cd server-go
 go test -v ./internal/...

@@ -146,5 +146,5 @@ pub async fn punch_udp_hole(
             _ => {}
         }
     }
-    Err("UDP hole punch timed out (symmetric NAT); falling back to zero-knowledge relay".into())
+    Err("UDP hole punch timed out (symmetric NAT); falling back to encrypted relay".into())
 }

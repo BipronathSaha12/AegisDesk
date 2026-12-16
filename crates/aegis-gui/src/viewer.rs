@@ -247,7 +247,7 @@ async fn run_viewer_session(
             }
         });
     } else {
-        // 9-digit Device ID via Go Signaling & Zero-Knowledge Relay
+        // 9-digit Device ID via Go Signaling & Relay
         let target_id: u32 = trimmed
             .chars()
             .filter(|c| c.is_ascii_digit())
@@ -261,7 +261,7 @@ async fn run_viewer_session(
 
         let (ws, _) = connect_async(&signaling_url).await?;
         let (mut ws_tx, mut ws_rx) = ws.split();
-        transport_label = "Zero-Knowledge Relay (Noise_XX)".to_string();
+        transport_label = "Encrypted Relay (Noise_XX)".to_string();
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

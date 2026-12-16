@@ -45,7 +45,7 @@ impl TrayController {
         let icon = build_shield_icon();
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("AegisDesk — Zero-Knowledge Remote Control")
+            .with_tooltip("AegisDesk — Remote Desktop Control")
             .with_icon(icon)
             .build()
             .ok()?;

@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     println!("=========================================================");
-    println!("  AegisDesk Host Agent (CPU-First, Zero-Knowledge E2EE)");
+    println!("  AegisDesk Host Agent (CPU-First, End-to-End Encrypted)");
     println!("  Your Device ID : {}", identity.formatted_device_id());
     println!("  Ed25519 FP     : {}", &identity.fingerprint_hex()[..32]);
     println!(
