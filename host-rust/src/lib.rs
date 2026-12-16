@@ -6,6 +6,7 @@ pub mod engine;
 pub mod identity;
 pub mod input;
 pub mod net;
+pub mod platform;
 pub mod protocol;
 pub mod safety;
 pub mod transfer;

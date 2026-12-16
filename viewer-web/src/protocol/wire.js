@@ -33,6 +33,7 @@ export const TileCodec = {
 
 export const CODEC_CAP_RAW = 0x01;
 export const CODEC_CAP_LZ4 = 0x02;
+export const CODEC_CAP_VP8 = 0x08;
 export const CODEC_CAP_YUV420_LZ4 = 0x10;
 export const CODEC_CAP_RGB565 = 0x20;
 
@@ -260,6 +261,18 @@ export function decodeInner(buf) {
       return {
         type: "ClipboardSync",
         text: new TextDecoder().decode(body.subarray(3, 3 + dlen)),
+      };
+    }
+    case MsgType.FileChunk: {
+      const dlen = bdv.getUint16(49, false);
+      return {
+        type: "FileChunk",
+        transferId: bdv.getUint32(0, false),
+        chunkKind: body[4],
+        chunkIndex: bdv.getUint32(5, false),
+        totalSize: Number(bdv.getBigUint64(9, false)),
+        sha256: body.subarray(17, 49),
+        data: body.subarray(51, 51 + dlen),
       };
     }
     case MsgType.Heartbeat:

@@ -104,6 +104,23 @@ export class CanvasTileRenderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d", { alpha: false });
     this.tileImg = this.ctx ? this.ctx.createImageData(64, 64) : null;
+    this.vp8Decoder = null;
+    this.pendingVp8Target = null;
+  }
+
+  ensureVp8Decoder(width, height) {
+    if (this.vp8Decoder || typeof globalThis.VideoDecoder === "undefined") return;
+    this.vp8Decoder = new globalThis.VideoDecoder({
+      output: (videoFrame) => {
+        if (this.ctx && this.pendingVp8Target) {
+          const { x, y, w, h } = this.pendingVp8Target;
+          this.ctx.drawImage(videoFrame, x, y, w, h);
+        }
+        videoFrame.close();
+      },
+      error: () => {},
+    });
+    this.vp8Decoder.configure({ codec: "vp8", codedWidth: width, codedHeight: height });
   }
 
   applyTileDelta(delta) {
@@ -113,6 +130,20 @@ export class CanvasTileRenderer {
       this.canvas.height = delta.screenHeight;
     }
     for (const tile of delta.tiles) {
+      if (tile.codec === TileCodec.Vp8 && typeof globalThis.EncodedVideoChunk !== "undefined") {
+        this.ensureVp8Decoder(tile.w, tile.h);
+        if (this.vp8Decoder && this.vp8Decoder.state === "configured") {
+          this.pendingVp8Target = { x: tile.x, y: tile.y, w: tile.w, h: tile.h };
+          this.vp8Decoder.decode(
+            new globalThis.EncodedVideoChunk({
+              type: (tile.tileFlags & 0x01) !== 0 ? "key" : "delta",
+              timestamp: delta.frameId * 33333,
+              data: tile.data,
+            })
+          );
+        }
+        continue;
+      }
       const rgba = decodeTileToRgba(tile);
       const img =
         tile.w === 64 && tile.h === 64

@@ -2,14 +2,14 @@ use aegisdesk_host::audit::AuditLog;
 use aegisdesk_host::config::HostConfig;
 use aegisdesk_host::crypto::auth::{SessionPinManager, UnattendedVerifier};
 use aegisdesk_host::identity::DeviceIdentity;
-use aegisdesk_host::net::quic::build_quic_server;
+use aegisdesk_host::net::quic::{build_quic_server, run_quic_accept_loop};
 use aegisdesk_host::net::relay_client::{run_signaling_client, serve_direct_ws};
 use aegisdesk_host::net::session::HostRuntimeState;
 use aegisdesk_host::safety::consent::InteractiveConsentPrompter;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -20,8 +20,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .init();
 
-    let mut cfg = HostConfig::default();
     let args: Vec<String> = std::env::args().collect();
+
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--service") {
+        if let Err(e) = aegisdesk_host::platform::win_service::run_windows_service() {
+            error!("Windows service exit: {}", e);
+        }
+        return Ok(());
+    }
+
+    let mut cfg = HostConfig::default();
     if args.iter().any(|a| a == "--low-spec") {
         cfg.low_spec_mode = true;
     }
@@ -36,7 +45,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let id_path = cfg.data_dir.join("identity.key");
     let identity = DeviceIdentity::load_or_generate(&id_path)?;
-    let audit = Arc::new(AuditLog::open(&cfg.data_dir.join("audit.jsonl"))?);
+
+    let audit_path = cfg.data_dir.join("audit.jsonl");
+    match AuditLog::verify_chain(&audit_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            error!("SECURITY ALERT: Audit log hash chain verification FAILED at {:?}!", audit_path);
+            return Err("audit log integrity check failed".into());
+        }
+        Err(e) => {
+            error!("Failed to inspect audit log {:?}: {}", audit_path, e);
+        }
+    }
+    let audit = Arc::new(AuditLog::open(&audit_path)?);
 
     let mut pin_mgr = SessionPinManager::new();
     let initial_pin = pin_mgr.generate_pin(Duration::from_secs(300));
@@ -57,10 +78,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("  Emergency Kill : Ctrl + Alt + Pause");
     println!("=========================================================");
 
-    if let Ok(quic_ep) = build_quic_server(cfg.quic_bind.parse()?) {
-        info!("QUIC P2P endpoint bound at {}", quic_ep.local_addr()?);
-    }
-
     let state = Arc::new(HostRuntimeState {
         identity,
         config: cfg.clone(),
@@ -72,6 +89,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         headless,
     });
     let prompter = Arc::new(InteractiveConsentPrompter);
+
+    if let Ok(quic_ep) = build_quic_server(cfg.quic_bind.parse()?) {
+        info!("QUIC P2P endpoint listening at {}", quic_ep.local_addr()?);
+        let st_q = state.clone();
+        let pr_q = prompter.clone();
+        tokio::spawn(async move {
+            run_quic_accept_loop(quic_ep, st_q, pr_q).await;
+        });
+    }
 
     if let Some(ws_bind) = cfg.direct_ws_bind.clone() {
         let st = state.clone();

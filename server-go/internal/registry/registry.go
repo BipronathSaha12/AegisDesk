@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
+
+	"github.com/aegisdesk/server-go/internal/storage"
 )
 
 var (
@@ -71,20 +75,36 @@ type BindingRecord struct {
 	LastSeen  time.Time
 }
 
-// Store keeps in-memory bindings from 9-digit Device IDs to Ed25519 public keys
-// to reject mid-flight Device ID hijacking attempts.
+// Store keeps bindings from 9-digit Device IDs to Ed25519 public keys
+// in memory and optionally backed by Redis for horizontally scaled relay pods.
 type Store struct {
 	mu      sync.RWMutex
 	records map[uint32]BindingRecord
+	redis   *storage.RedisClient
 }
 
 func NewStore() *Store {
 	return &Store{records: make(map[uint32]BindingRecord)}
 }
 
+func NewStoreWithRedis(redis *storage.RedisClient) *Store {
+	return &Store{
+		records: make(map[uint32]BindingRecord),
+		redis:   redis,
+	}
+}
+
 func (s *Store) Bind(deviceID uint32, pubKey, sig []byte, timestampUnix int64, now time.Time) error {
 	if err := VerifyRegistration(deviceID, pubKey, sig, timestampUnix, now); err != nil {
 		return err
+	}
+	if s.redis != nil {
+		rKey := fmt.Sprintf("aegis:dev:%09d", deviceID)
+		b64 := base64.StdEncoding.EncodeToString(pubKey)
+		if existing, err := s.redis.Get(rKey); err == nil && existing != b64 {
+			return ErrDeviceIDCollision
+		}
+		_ = s.redis.SetEX(rKey, b64, 24*time.Hour)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -105,7 +125,18 @@ func (s *Store) Bind(deviceID uint32, pubKey, sig []byte, timestampUnix int64, n
 
 func (s *Store) Lookup(deviceID uint32) (BindingRecord, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	rec, ok := s.records[deviceID]
-	return rec, ok
+	s.mu.RUnlock()
+	if ok {
+		return rec, true
+	}
+	if s.redis != nil {
+		rKey := fmt.Sprintf("aegis:dev:%09d", deviceID)
+		if b64, err := s.redis.Get(rKey); err == nil {
+			if pk, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				return BindingRecord{DeviceID: deviceID, PubKey: pk, LastSeen: time.Now().UTC()}, true
+			}
+		}
+	}
+	return BindingRecord{}, false
 }

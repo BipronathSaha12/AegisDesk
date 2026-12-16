@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/aegisdesk/server-go/internal/storage"
 )
 
 type bucket struct {
@@ -13,7 +15,8 @@ type bucket struct {
 	blockedTill time.Time
 }
 
-// Limiter enforces per-IP and per-Device-ID token-bucket rate limits and exponential backoff.
+// Limiter enforces per-IP and per-Device-ID token-bucket rate limits and exponential backoff,
+// optionally synchronizing failure windows across pods via Redis.
 type Limiter struct {
 	mu          sync.Mutex
 	entries     map[string]*bucket
@@ -22,6 +25,13 @@ type Limiter struct {
 	baseBackoff time.Duration
 	maxBackoff  time.Duration
 	nowFn       func() time.Time
+	redis       *storage.RedisClient
+}
+
+func (l *Limiter) WithRedis(r *storage.RedisClient) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.redis = r
 }
 
 func NewLimiter(capacity, refillPerSec float64, baseBackoff, maxBackoff time.Duration) *Limiter {
@@ -79,7 +89,7 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 // RecordFailure applies exponential backoff after repeated authentication/PIN failures.
 func (l *Limiter) RecordFailure(key string) time.Duration {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	redis := l.redis
 
 	now := l.nowFn()
 	b, ok := l.entries[key]
@@ -89,7 +99,13 @@ func (l *Limiter) RecordFailure(key string) time.Duration {
 	}
 
 	b.failures++
+	if redis != nil {
+		if n, err := redis.IncrWithTTL("aegis:fail:"+key, l.maxBackoff); err == nil && uint32(n) > b.failures {
+			b.failures = uint32(n)
+		}
+	}
 	if b.failures < 3 {
+		l.mu.Unlock()
 		return 0
 	}
 	shift := b.failures - 3
@@ -101,6 +117,7 @@ func (l *Limiter) RecordFailure(key string) time.Duration {
 		backoff = l.maxBackoff
 	}
 	b.blockedTill = now.Add(backoff)
+	l.mu.Unlock()
 	return backoff
 }
 

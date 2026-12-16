@@ -1,4 +1,5 @@
 use crate::identity::DeviceIdentity;
+use crate::net::quic::{probe_stun_reflexive_addr, punch_udp_hole};
 use crate::net::session::{run_host_session, HostRuntimeState};
 use crate::safety::consent::ConsentPrompter;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -6,7 +7,9 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
@@ -32,6 +35,12 @@ struct SignalMsg {
     display_name: String,
     #[serde(default)]
     relay_token: String,
+    #[serde(default)]
+    candidate: String,
+    #[serde(default)]
+    stun_addr: String,
+    #[serde(default)]
+    udp_relay: String,
 }
 
 /// Runs the direct local/LAN WebSocket listener (for zero-install browser viewers without a relay hop)
@@ -119,13 +128,25 @@ pub async fn run_signaling_client(
                 }
 
                 let (relay_out_tx, mut relay_out_rx) = mpsc::channel::<Vec<u8>>(256);
+                let (signal_out_tx, mut signal_out_rx) = mpsc::channel::<String>(32);
                 let active_sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
                     Arc::new(Mutex::new(HashMap::new()));
+                let mut reflexive_candidate: Option<String> = None;
 
                 let writer = tokio::spawn(async move {
-                    while let Some(frame) = relay_out_rx.recv().await {
-                        if ws_tx.send(Message::Binary(frame)).await.is_err() {
-                            break;
+                    loop {
+                        tokio::select! {
+                            Some(frame) = relay_out_rx.recv() => {
+                                if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(txt) = signal_out_rx.recv() => {
+                                if ws_tx.send(Message::Text(txt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            else => break,
                         }
                     }
                 });
@@ -134,7 +155,37 @@ pub async fn run_signaling_client(
                     match msg {
                         Message::Text(txt) => {
                             if let Ok(sig) = serde_json::from_str::<SignalMsg>(&txt) {
-                                if sig.kind == "incoming_session" {
+                                if sig.kind == "registered" && !sig.stun_addr.is_empty() {
+                                    if let Ok(addr) = probe_stun_reflexive_addr(&sig.stun_addr).await {
+                                        info!("STUN reflexive candidate discovered: {}", addr);
+                                        reflexive_candidate = Some(addr);
+                                    }
+                                } else if sig.kind == "ice_candidate" && !sig.candidate.is_empty() {
+                                    if let Ok(peer_addr) = sig.candidate.parse::<SocketAddr>() {
+                                        tokio::spawn(async move {
+                                            match punch_udp_hole(peer_addr, Duration::from_secs(2)).await {
+                                                Ok(_) => info!("P2P UDP hole punch succeeded to {}", peer_addr),
+                                                Err(e) => warn!("{}", e),
+                                            }
+                                        });
+                                    }
+                                } else if sig.kind == "incoming_session" {
+                                    if let Some(ref cand) = reflexive_candidate {
+                                        let ice_reply = serde_json::json!({
+                                            "type": "ice_candidate",
+                                            "target_id": sig.device_id,
+                                            "session_id": sig.session_id,
+                                            "candidate": cand,
+                                        })
+                                        .to_string();
+                                        let _ = signal_out_tx.try_send(ice_reply);
+                                    }
+                                    if let Ok(peer_addr) = sig.candidate.parse::<SocketAddr>() {
+                                        tokio::spawn(async move {
+                                            let _ = punch_udp_hole(peer_addr, Duration::from_secs(2)).await;
+                                        });
+                                    }
+
                                     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
                                     let (sess_out_tx, mut sess_out_rx) = mpsc::channel::<Vec<u8>>(128);
                                     active_sessions.lock().await.insert(sig.session_id, in_tx);

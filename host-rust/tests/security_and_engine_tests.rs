@@ -6,7 +6,8 @@ use aegisdesk_host::crypto::auth::{
     PERM_VIEW,
 };
 use aegisdesk_host::crypto::noise::{NoiseHandshake, Role};
-use aegisdesk_host::engine::codec::TileEncoder;
+use aegisdesk_host::crypto::secrets::{seal_secret_bytes, unseal_secret_bytes};
+use aegisdesk_host::engine::codec::{coalesce_motion_tiles, TileEncoder};
 use aegisdesk_host::engine::tiler::{DirtyTile, TileDiffer, TileKind};
 use aegisdesk_host::identity::DeviceIdentity;
 use aegisdesk_host::input::{InputBoundaryHandle, NoopInputDriver};
@@ -16,8 +17,14 @@ use aegisdesk_host::protocol::frame::{
     CODEC_CAP_RAW, CODEC_CAP_RGB565, CODEC_CAP_YUV420_LZ4, CODEC_CAP_ZSTD,
 };
 use aegisdesk_host::protocol::replay::ReplayWindow;
-use aegisdesk_host::safety::consent::PolicyConsentPrompter;
-use aegisdesk_host::transfer::{FileTransferManager, CHUNK_KIND_OFFER};
+use aegisdesk_host::safety::consent::{
+    prompt_async_with_timeout, ConsentDecision, ConsentPrompter, ConsentRequest,
+    PolicyConsentPrompter,
+};
+use aegisdesk_host::transfer::{
+    FileTransferManager, OutboundFileTransfer, CHUNK_KIND_ACK, CHUNK_KIND_COMPLETE,
+    CHUNK_KIND_DATA, CHUNK_KIND_OFFER,
+};
 use bytes::BytesMut;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -414,4 +421,146 @@ async fn test_end_to_end_encrypted_tile_streaming_session() {
     let _ = Sha256::digest(b"done");
     assert!(AuditLog::verify_chain(&dir.join("audit.jsonl")).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_dpapi_secret_seal_and_motion_macro_coalesce() {
+    let raw = [0x42u8; 32];
+    let sealed = seal_secret_bytes(&raw).unwrap();
+    let (unsealed, _) = unseal_secret_bytes(&sealed).unwrap();
+    assert_eq!(unsealed, raw);
+
+    let tiles = vec![
+        DirtyTile {
+            x: 64,
+            y: 64,
+            w: 64,
+            h: 64,
+            kind: TileKind::Motion,
+            is_keyframe: false,
+        },
+        DirtyTile {
+            x: 128,
+            y: 64,
+            w: 32,
+            h: 64,
+            kind: TileKind::Motion,
+            is_keyframe: false,
+        },
+    ];
+    let rect = coalesce_motion_tiles(&tiles).unwrap();
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (64, 64, 96, 64));
+}
+
+#[test]
+fn test_bidirectional_file_transfer_with_acks() {
+    let dir = std::env::temp_dir().join(format!("aegis_ft_{}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_file = dir.join("report.txt");
+    std::fs::write(&src_file, b"hello zero-knowledge file transfer").unwrap();
+
+    let audit = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+    let mut outbound = OutboundFileTransfer::open(7, &src_file, 1024 * 1024).unwrap();
+    let mut inbound = FileTransferManager::new(dir.join("inbox"), 1024 * 1024);
+    let perms = SessionPermissions::full_control();
+
+    // Send OFFER
+    if let InnerMessage::FileChunk {
+        transfer_id,
+        chunk_kind,
+        chunk_index,
+        total_size,
+        sha256,
+        data,
+    } = outbound.offer_msg()
+    {
+        let out = inbound
+            .handle_chunk_with_ack(
+                perms,
+                1,
+                &audit,
+                transfer_id,
+                chunk_kind,
+                chunk_index,
+                total_size,
+                sha256,
+                &data,
+            )
+            .unwrap();
+        assert!(out.ack_msg.is_some());
+    }
+
+    // Stream chunks + COMPLETE
+    while let Some(InnerMessage::FileChunk {
+        transfer_id,
+        chunk_kind,
+        chunk_index,
+        total_size,
+        sha256,
+        data,
+    }) = outbound.next_chunk_msg().unwrap()
+    {
+        let outcome = inbound
+            .handle_chunk_with_ack(
+                perms,
+                1,
+                &audit,
+                transfer_id,
+                chunk_kind,
+                chunk_index,
+                total_size,
+                sha256,
+                &data,
+            )
+            .unwrap();
+        if let Some(InnerMessage::FileChunk {
+            chunk_kind: ack_kind,
+            chunk_index: ack_idx,
+            ..
+        }) = outcome.ack_msg
+        {
+            assert_eq!(ack_kind, CHUNK_KIND_ACK);
+            outbound.record_ack(ack_idx);
+        }
+        if chunk_kind == CHUNK_KIND_COMPLETE {
+            let saved = outcome.completed_path.unwrap();
+            assert_eq!(
+                std::fs::read(saved).unwrap(),
+                b"hello zero-knowledge file transfer"
+            );
+            break;
+        }
+        assert_eq!(chunk_kind, CHUNK_KIND_DATA);
+    }
+    assert!(outbound.last_acked().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_nonblocking_consent_auto_rejects_on_timeout() {
+    struct HangingPrompter;
+    impl ConsentPrompter for HangingPrompter {
+        fn prompt(&self, _req: &ConsentRequest) -> ConsentDecision {
+            std::thread::sleep(Duration::from_millis(500));
+            ConsentDecision {
+                accepted: true,
+                granted_perms: SessionPermissions::full_control(),
+            }
+        }
+    }
+
+    let decision = prompt_async_with_timeout(
+        Arc::new(HangingPrompter),
+        ConsentRequest {
+            requester_name: "Test".into(),
+            remote_device_id: 100000001,
+            remote_fingerprint_hex: "aa".repeat(32),
+            short_auth_code: "1234-5678".into(),
+            requested_perms: SessionPermissions::full_control(),
+        },
+        Duration::from_millis(40),
+    )
+    .await;
+    assert!(!decision.accepted);
+    assert_eq!(decision.granted_perms.0, 0);
 }

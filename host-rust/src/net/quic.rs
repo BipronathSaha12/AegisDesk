@@ -1,12 +1,18 @@
+use crate::net::session::{run_host_session, HostRuntimeState};
+use crate::safety::consent::ConsentPrompter;
 use quinn::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
 
 /// Builds a lightweight QUIC server endpoint with an ephemeral cert;
 /// true E2EE & device identity are enforced inside the Noise_XX layer.
-pub fn build_quic_server(bind_addr: SocketAddr) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+pub fn build_quic_server(
+    bind_addr: SocketAddr,
+) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     let cert = rcgen::generate_simple_self_signed(vec!["aegisdesk.local".to_string()])?;
     let cert_der = CertificateDer::from(cert.cert);
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
@@ -26,8 +32,82 @@ pub fn build_quic_server(bind_addr: SocketAddr) -> Result<Endpoint, Box<dyn std:
     Ok(endpoint)
 }
 
+/// Accepts incoming direct P2P QUIC connections and bridges length-prefixed AEGIS-WP/1
+/// frames directly into `run_host_session`.
+pub async fn run_quic_accept_loop(
+    endpoint: Endpoint,
+    state: Arc<HostRuntimeState>,
+    prompter: Arc<dyn ConsentPrompter>,
+) {
+    let mut next_sid: u32 = 10_000;
+    while let Some(incoming) = endpoint.accept().await {
+        let state = state.clone();
+        let prompter = prompter.clone();
+        next_sid = next_sid.wrapping_add(1).max(1);
+        let sid = next_sid;
+
+        tokio::spawn(async move {
+            let conn = match incoming.await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("QUIC incoming handshake failed: {}", e);
+                    return;
+                }
+            };
+            info!("Direct P2P QUIC peer connected from {}", conn.remote_address());
+
+            let Ok((mut send_stream, mut recv_stream)) = conn.accept_bi().await else {
+                warn!("QUIC peer failed to open bidirectional stream");
+                return;
+            };
+
+            let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
+            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+
+            let sess_task = tokio::spawn(run_host_session(state, prompter, sid, in_rx, out_tx));
+
+            let write_task = tokio::spawn(async move {
+                while let Some(pkt) = out_rx.recv().await {
+                    if pkt.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    let len_buf = (pkt.len() as u16).to_be_bytes();
+                    if send_stream.write_all(&len_buf).await.is_err()
+                        || send_stream.write_all(&pkt).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            loop {
+                let mut len_buf = [0u8; 2];
+                if recv_stream.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let frame_len = u16::from_be_bytes(len_buf) as usize;
+                if frame_len == 0 || frame_len > 65520 {
+                    break;
+                }
+                let mut frame = vec![0u8; frame_len];
+                if recv_stream.read_exact(&mut frame).await.is_err() {
+                    break;
+                }
+                if in_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+            drop(in_tx);
+            let _ = sess_task.await;
+            write_task.abort();
+        });
+    }
+}
+
 /// Queries the Go STUN UDP reflector to learn our public NAT-mapped IP:Port for UDP hole punching.
-pub async fn probe_stun_reflexive_addr(stun_addr: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn probe_stun_reflexive_addr(
+    stun_addr: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect(stun_addr).await?;
     let mut req = Vec::with_capacity(14);
@@ -43,4 +123,28 @@ pub async fn probe_stun_reflexive_addr(stun_addr: &str) -> Result<String, Box<dy
     } else {
         Err("invalid STUN reflection response".into())
     }
+}
+
+/// Sends simultaneous UDP hole-punch probes to a peer's reflexive candidate address.
+/// Returns `true` if a symmetric `"AEGISPUNCH"` probe/ack is exchanged before timeout.
+pub async fn punch_udp_hole(
+    peer_candidate: SocketAddr,
+    timeout: std::time::Duration,
+) -> Result<UdpSocket, Box<dyn std::error::Error + Send + Sync>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 64];
+
+    while tokio::time::Instant::now() < deadline {
+        let _ = sock.send_to(b"AEGISPUNCH", peer_candidate).await;
+        match tokio::time::timeout(std::time::Duration::from_millis(200), sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) if from == peer_candidate && n >= 10 && &buf[..10] == b"AEGISPUNCH" => {
+                let _ = sock.send_to(b"AEGISPUNCH", peer_candidate).await;
+                sock.connect(peer_candidate).await?;
+                return Ok(sock);
+            }
+            _ => {}
+        }
+    }
+    Err("UDP hole punch timed out (symmetric NAT); falling back to zero-knowledge relay".into())
 }

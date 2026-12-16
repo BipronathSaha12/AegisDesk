@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aegisdesk/server-go/internal/auth"
@@ -36,16 +38,24 @@ type activeRelaySession struct {
 	maxBps    int64
 }
 
-// Hub manages stateless signaling, ICE/UDP endpoint exchange, and zero-knowledge WS relay.
+// Hub manages stateless signaling, ICE/UDP endpoint exchange, zero-knowledge WS relay,
+// Origin pinning, trusted-proxy IP extraction, and Prometheus metrics.
 type Hub struct {
-	mu       sync.RWMutex
-	peers    map[uint32]*peerConn
-	sessions map[uint32]*activeRelaySession
-	registry *registry.Store
-	tokens   *auth.TokenService
-	limiter  *ratelimit.Limiter
-	udpRelay string
-	stunAddr string
+	mu             sync.RWMutex
+	peers          map[uint32]*peerConn
+	sessions       map[uint32]*activeRelaySession
+	registry       *registry.Store
+	tokens         *auth.TokenService
+	limiter        *ratelimit.Limiter
+	udpRelay       string
+	stunAddr       string
+	allowedOrigins []string
+	trustedProxies []*net.IPNet
+
+	relayBytesTotal     atomic.Uint64
+	rateLimitBlocks     atomic.Uint64
+	authFailures        atomic.Uint64
+	originRejections    atomic.Uint64
 }
 
 func NewHub(reg *registry.Store, tokens *auth.TokenService, limiter *ratelimit.Limiter, udpRelayAddr, stunAddr string) *Hub {
@@ -58,6 +68,36 @@ func NewHub(reg *registry.Store, tokens *auth.TokenService, limiter *ratelimit.L
 		udpRelay: udpRelayAddr,
 		stunAddr: stunAddr,
 	}
+}
+
+func (h *Hub) SetSecurityPolicy(allowedOrigins []string, trustedProxyCIDRs []string) error {
+	var nets []*net.IPNet
+	for _, raw := range trustedProxyCIDRs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "/") {
+			if ip := net.ParseIP(raw); ip != nil {
+				maskBits := 32
+				if ip.To4() == nil {
+					maskBits = 128
+				}
+				nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(maskBits, maskBits)})
+				continue
+			}
+		}
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			return err
+		}
+		nets = append(nets, ipNet)
+	}
+	h.mu.Lock()
+	h.allowedOrigins = allowedOrigins
+	h.trustedProxies = nets
+	h.mu.Unlock()
+	return nil
 }
 
 type signalMsg struct {
@@ -82,6 +122,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/healthz":
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok","service":"aegisdesk-signaling"}`))
+	case "/metrics":
+		h.serveMetrics(w)
 	case "/ws":
 		h.handleWS(w, r)
 	default:
@@ -89,24 +131,81 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func clientIP(r *http.Request) string {
+func (h *Hub) serveMetrics(w http.ResponseWriter) {
+	h.mu.RLock()
+	peers := len(h.peers)
+	sessions := len(h.sessions)
+	h.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = fmt.Fprintf(w,
+		"# TYPE aegis_peers_online gauge\naegis_peers_online %d\n"+
+			"# TYPE aegis_sessions_active gauge\naegis_sessions_active %d\n"+
+			"# TYPE aegis_relay_bytes_forwarded_total counter\naegis_relay_bytes_forwarded_total %d\n"+
+			"# TYPE aegis_rate_limit_blocks_total counter\naegis_rate_limit_blocks_total %d\n"+
+			"# TYPE aegis_auth_failures_total counter\naegis_auth_failures_total %d\n"+
+			"# TYPE aegis_origin_rejections_total counter\naegis_origin_rejections_total %d\n",
+		peers,
+		sessions,
+		h.relayBytesTotal.Load(),
+		h.rateLimitBlocks.Load(),
+		h.authFailures.Load(),
+		h.originRejections.Load(),
+	)
+}
+
+func (h *Hub) ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	remoteIP := net.ParseIP(host)
+	h.mu.RLock()
+	trusted := h.trustedProxies
+	h.mu.RUnlock()
+
+	isTrusted := false
+	if remoteIP != nil {
+		for _, netw := range trusted {
+			if netw.Contains(remoteIP) {
+				isTrusted = true
+				break
+			}
+		}
+	}
+	if isTrusted {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			candidate := strings.TrimSpace(parts[0])
+			if net.ParseIP(candidate) != nil {
+				return candidate
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
+			return xri
+		}
 	}
 	return host
 }
 
 func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := h.ClientIP(r)
 	if ok, retry := h.limiter.Allow(ratelimit.IPKey(ip)); !ok {
+		h.rateLimitBlocks.Add(1)
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "rate limited: retry after "+retry.String(), http.StatusTooManyRequests)
 		return
 	}
 
-	ws, err := UpgradeWS(w, r)
+	h.mu.RLock()
+	origins := h.allowedOrigins
+	h.mu.RUnlock()
+
+	ws, err := UpgradeWS(w, r, origins...)
 	if err != nil {
+		if strings.Contains(err.Error(), "origin") {
+			h.originRejections.Add(1)
+		}
 		return
 	}
 	defer ws.Close()
@@ -166,6 +265,7 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			// Host reports failed viewer PIN/TOTP attempt so server enforces IP/target backoff.
 			if msg.TargetID != 0 {
+				h.authFailures.Add(1)
 				h.limiter.RecordFailure(ratelimit.DeviceKey(self.deviceID))
 				if target := h.getPeer(msg.TargetID); target != nil {
 					h.limiter.RecordFailure(ratelimit.IPKey(target.ip))
@@ -221,10 +321,12 @@ func (h *Hub) handleRegister(ws *WSConn, ip string, msg signalMsg) *peerConn {
 
 func (h *Hub) handleConnectRequest(src *peerConn, msg signalMsg) {
 	if ok, retry := h.limiter.Allow(ratelimit.IPKey(src.ip)); !ok {
+		h.rateLimitBlocks.Add(1)
 		h.sendErr(src.ws, "ip_rate_limited", retry.Milliseconds())
 		return
 	}
 	if ok, retry := h.limiter.Allow(ratelimit.DeviceKey(msg.TargetID)); !ok {
+		h.rateLimitBlocks.Add(1)
 		h.sendErr(src.ws, "target_rate_limited", retry.Milliseconds())
 		return
 	}
@@ -354,6 +456,8 @@ func (h *Hub) handleBinaryRelay(src *peerConn, frame []byte) {
 		// Forward strictly the opaque AEGIS-WP/1 packet to the target peer.
 		if err := dst.ws.WriteBinary(opaquePayload); err != nil {
 			log.Printf("relay forward error to %09d: %v", dstID, err)
+		} else {
+			h.relayBytesTotal.Add(uint64(len(opaquePayload)))
 		}
 	}
 }

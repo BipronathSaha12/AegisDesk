@@ -15,14 +15,14 @@ use crate::protocol::frame::{
     InnerMessage, OuterEnvelope, OuterType, CODEC_CAP_LZ4, CODEC_CAP_RAW, MAX_OUTER_PAYLOAD,
 };
 use crate::protocol::replay::ReplayWindow;
-use crate::safety::consent::{ConsentPrompter, ConsentRequest};
+use crate::safety::consent::{prompt_async_with_timeout, ConsentPrompter, ConsentRequest};
 use crate::safety::indicator::SessionSafetyIndicator;
 use crate::transfer::FileTransferManager;
 use bytes::BytesMut;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
@@ -224,13 +224,18 @@ pub async fn run_host_session(
     state.backoff.lock().await.reset(&peer_fp);
 
     let req_perms = SessionPermissions(requested_perms_bits & PERM_ALL);
-    let decision = prompter.prompt(&ConsentRequest {
-        requester_name: peer_name.clone(),
-        remote_device_id: peer_dev_id,
-        remote_fingerprint_hex: peer_fp.clone(),
-        short_auth_code: sas,
-        requested_perms: req_perms,
-    });
+    let decision = prompt_async_with_timeout(
+        prompter,
+        ConsentRequest {
+            requester_name: peer_name.clone(),
+            remote_device_id: peer_dev_id,
+            remote_fingerprint_hex: peer_fp.clone(),
+            short_auth_code: sas,
+            requested_perms: req_perms,
+        },
+        Duration::from_secs(30),
+    )
+    .await;
 
     if !decision.accepted {
         let _ = state.audit.record(
@@ -312,6 +317,36 @@ pub async fn run_host_session(
     let mut dirty_tiles: Vec<DirtyTile> = Vec::with_capacity(256);
     let mut frame_id: u32 = 1;
 
+    // Host OS clipboard watcher + writer (only active if granted_perms.can_clipboard() & !headless)
+    let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<String>(16);
+    let (clip_in_tx, mut clip_in_rx) = mpsc::channel::<String>(16);
+    let last_written_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if granted_perms.can_clipboard() && !state.headless {
+        let last_written_clone = last_written_clip.clone();
+        std::thread::spawn(move || {
+            let Ok(mut cb) = arboard::Clipboard::new() else { return; };
+            let mut last_seen = cb.get_text().unwrap_or_default();
+            loop {
+                while let Ok(incoming_txt) = clip_in_rx.try_recv() {
+                    if let Ok(mut guard) = last_written_clone.try_lock() {
+                        *guard = Some(incoming_txt.clone());
+                    }
+                    last_seen = incoming_txt.clone();
+                    let _ = cb.set_text(incoming_txt);
+                }
+                if let Ok(cur) = cb.get_text() {
+                    if cur != last_seen && !cur.is_empty() && cur.len() <= 32_768 {
+                        last_seen = cur.clone();
+                        if clip_out_tx.try_send(cur).is_err() {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+    }
+
     loop {
         if input_boundary.kill_requested.load(Ordering::SeqCst) {
             break;
@@ -351,7 +386,8 @@ pub async fn run_host_session(
                 }
                 InnerMessage::ClipboardSync { mime_type: _, text } => {
                     if granted_perms.can_clipboard() {
-                        info!("Clipboard sync received ({} bytes)", text.len());
+                        info!("Clipboard sync applied to host ({} bytes)", text.len());
+                        let _ = clip_in_tx.try_send(text);
                     } else {
                         let _ = state.audit.record("BLOCKED_CLIPBOARD", session_id, Some(peer_dev_id), None, "PERM_CLIPBOARD denied");
                     }
@@ -364,7 +400,7 @@ pub async fn run_host_session(
                     sha256,
                     data,
                 } => {
-                    let _ = file_mgr.handle_chunk(
+                    if let Ok(outcome) = file_mgr.handle_chunk_with_ack(
                         granted_perms,
                         session_id,
                         &state.audit,
@@ -374,7 +410,14 @@ pub async fn run_host_session(
                         total_size,
                         sha256,
                         &data,
-                    );
+                    ) {
+                        if let Some(ack) = outcome.ack_msg {
+                            let ts = start_instant.elapsed().as_millis() as u32;
+                            if noise.encrypt_inner(&ack, ts, &mut inner_scratch, &mut cipher_scratch).is_ok() {
+                                let _ = send_outer(OuterType::NoiseTransport, cipher_scratch.clone(), &mut seq_out, &mut encode_scratch, &outbound_tx);
+                            }
+                        }
+                    }
                 }
                 InnerMessage::Control(op) => match op {
                     crate::protocol::frame::ControlOp::SwitchMonitor(idx) => {
@@ -408,6 +451,20 @@ pub async fn run_host_session(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Forward local host clipboard changes to viewer if PERM_CLIPBOARD is granted
+        while let Ok(host_clip) = clip_out_rx.try_recv() {
+            if granted_perms.can_clipboard() {
+                let msg = InnerMessage::ClipboardSync {
+                    mime_type: 0x01,
+                    text: host_clip,
+                };
+                let ts = start_instant.elapsed().as_millis() as u32;
+                if noise.encrypt_inner(&msg, ts, &mut inner_scratch, &mut cipher_scratch).is_ok() {
+                    let _ = send_outer(OuterType::NoiseTransport, cipher_scratch.clone(), &mut seq_out, &mut encode_scratch, &outbound_tx);
+                }
             }
         }
 

@@ -566,3 +566,15 @@ export function formatDeviceId(id) {
   const s = String(id).padStart(9, "0");
   return `${s.slice(0, 3)}-${s.slice(3, 6)}-${s.slice(6, 9)}`;
 }
+
+// Signs signaling server registration message matching Go `registry.VerifyRegistration`:
+// "AEGIS_REGISTER_V1" || device_id (4B BE) || timestamp (8B BE)
+export function signRegistration(edSeed, deviceId, timestampUnix) {
+  const prefix = new TextEncoder().encode("AEGIS_REGISTER_V1");
+  const msg = new Uint8Array(prefix.length + 12);
+  msg.set(prefix, 0);
+  const dv = new DataView(msg.buffer);
+  dv.setUint32(prefix.length, deviceId >>> 0, false);
+  dv.setBigUint64(prefix.length + 4, BigInt(timestampUnix), false);
+  return ed25519Sign(edSeed, msg);
+}

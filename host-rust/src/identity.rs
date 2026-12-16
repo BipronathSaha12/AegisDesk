@@ -1,3 +1,4 @@
+use crate::crypto::secrets::{seal_secret_bytes, unseal_secret_bytes};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
@@ -26,15 +27,23 @@ pub struct DeviceIdentity {
 }
 
 impl DeviceIdentity {
-    /// Loads existing Ed25519 keypair from `path`, or generates a new one on first launch.
+    /// Loads existing Ed25519 keypair from `path` (DPAPI-sealed on Windows),
+    /// or generates a new one on first launch.
     pub fn load_or_generate(path: &Path) -> Result<Self, IdentityError> {
         if path.exists() {
-            let raw = Zeroizing::new(fs::read(path)?);
+            let disk = fs::read(path)?;
+            let (plain_vec, needs_reseal) = unseal_secret_bytes(&disk)?;
+            let raw = Zeroizing::new(plain_vec);
             if raw.len() != 32 {
                 return Err(IdentityError::InvalidKeyFile);
             }
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&raw);
+            if needs_reseal {
+                if let Ok(sealed) = seal_secret_bytes(&seed) {
+                    let _ = fs::write(path, sealed);
+                }
+            }
             let signing_key = SigningKey::from_bytes(&seed);
             let device_id = derive_device_id(signing_key.verifying_key().as_bytes());
             return Ok(Self { signing_key, device_id });
@@ -45,7 +54,8 @@ impl DeviceIdentity {
         }
         let signing_key = SigningKey::generate(&mut OsRng);
         let secret = Zeroizing::new(signing_key.to_bytes());
-        fs::write(path, *secret)?;
+        let sealed = seal_secret_bytes(&*secret)?;
+        fs::write(path, sealed)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

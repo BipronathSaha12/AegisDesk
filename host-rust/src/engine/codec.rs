@@ -4,18 +4,287 @@ use crate::protocol::frame::{
     CODEC_CAP_YUV420_LZ4, CODEC_CAP_ZSTD,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionMacroRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// Coalesces adjacent dirty Motion tiles into a bounding macro-rectangle for VP8 encoding.
+pub fn coalesce_motion_tiles(tiles: &[DirtyTile]) -> Option<MotionMacroRect> {
+    let mut min_x = u16::MAX;
+    let mut min_y = u16::MAX;
+    let mut max_x = 0u16;
+    let mut max_y = 0u16;
+    let mut found = false;
+
+    for t in tiles {
+        if t.kind == TileKind::Motion {
+            found = true;
+            min_x = min_x.min(t.x);
+            min_y = min_y.min(t.y);
+            max_x = max_x.max(t.x + t.w as u16);
+            max_y = max_y.max(t.y + t.h as u16);
+        }
+    }
+    if found {
+        Some(MotionMacroRect {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x,
+            h: max_y - min_y,
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "libvpx")]
-mod vpx_ffi {
-    use std::ffi::{c_int, c_uint, c_void};
-    // Minimal C ABI bindings for libvpx software VP8 encoding when `--features libvpx` is enabled.
+pub mod vpx_ffi {
+    use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
+
+    pub const VPX_IMG_FMT_I420: c_uint = 0x102;
+    pub const VPX_CODEC_CX_FRAME_PKT: c_int = 0;
+    pub const VPX_DL_REALTIME: c_ulong = 1;
+    pub const VPX_ENCODER_ABI_VERSION: c_int = 14 + 23; // libvpx >= 1.8 compatible ABI check
+
     #[repr(C)]
     pub struct vpx_codec_iface_t {
         _private: [u8; 0],
     }
+
+    #[repr(C)]
+    pub struct vpx_codec_ctx_t {
+        pub name: *const i8,
+        pub iface: *const vpx_codec_iface_t,
+        pub err: c_int,
+        pub err_detail: *const i8,
+        pub init_flags: c_long,
+        pub config: *const c_void,
+        pub priv_ptr: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct vpx_rational_t {
+        pub num: c_int,
+        pub den: c_int,
+    }
+
+    #[repr(C)]
+    pub struct vpx_codec_enc_cfg_t {
+        pub g_usage: c_uint,
+        pub g_threads: c_uint,
+        pub g_profile: c_uint,
+        pub g_w: c_uint,
+        pub g_h: c_uint,
+        pub g_bit_depth: c_int,
+        pub g_input_bit_depth: c_uint,
+        pub g_timebase: vpx_rational_t,
+        pub g_error_resilient: c_uint,
+        pub g_pass: c_int,
+        pub g_lag_in_frames: c_uint,
+        pub rc_dropframe_thresh: c_uint,
+        pub rc_resize_allowed: c_uint,
+        pub rc_scaled_width: c_uint,
+        pub rc_scaled_height: c_uint,
+        pub rc_resize_up_thresh: c_uint,
+        pub rc_resize_down_thresh: c_uint,
+        pub rc_end_usage: c_int,
+        pub rc_twopass_stats_in: [u8; 16],
+        pub rc_firstpass_mb_stats_in: [u8; 16],
+        pub rc_target_bitrate: c_uint,
+        pub rc_min_quantizer: c_uint,
+        pub rc_max_quantizer: c_uint,
+        pub rc_undershoot_pct: c_uint,
+        pub rc_overshoot_pct: c_uint,
+        pub rc_buf_sz: c_uint,
+        pub rc_buf_initial_sz: c_uint,
+        pub rc_buf_optimal_sz: c_uint,
+        pub rc_2pass_vbr_bias_pct: c_uint,
+        pub rc_2pass_vbr_minsection_pct: c_uint,
+        pub rc_2pass_vbr_maxsection_pct: c_uint,
+        pub kf_mode: c_int,
+        pub kf_min_dist: c_uint,
+        pub kf_max_dist: c_uint,
+        pub ss_number_layers: c_uint,
+        pub ss_enable_auto_alt_ref: [c_int; 5],
+        pub ss_target_bitrate: [c_uint; 5],
+        pub ts_number_layers: c_uint,
+        pub ts_target_bitrate: [c_uint; 5],
+        pub ts_rate_decimator: [c_uint; 5],
+        pub ts_periodicity: c_uint,
+        pub ts_layer_id: [c_uint; 16],
+    }
+
+    #[repr(C)]
+    pub struct vpx_image_t {
+        pub fmt: c_uint,
+        pub cs: c_uint,
+        pub range: c_uint,
+        pub w: c_uint,
+        pub h: c_uint,
+        pub bit_depth: c_uint,
+        pub d_w: c_uint,
+        pub d_h: c_uint,
+        pub r_w: c_uint,
+        pub r_h: c_uint,
+        pub x_chroma_shift: c_uint,
+        pub y_chroma_shift: c_uint,
+        pub planes: [*mut u8; 4],
+        pub stride: [c_int; 4],
+        pub bps: c_int,
+        pub user_priv: *mut c_void,
+        pub img_data: *mut u8,
+        pub img_data_owner: c_int,
+        pub self_allocd: c_int,
+        pub fb_priv: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub union vpx_pkt_data {
+        pub frame: vpx_frame_pkt,
+        pub pad: [u8; 128],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct vpx_frame_pkt {
+        pub buf: *mut c_void,
+        pub sz: usize,
+        pub pts: i64,
+        pub duration: c_ulong,
+        pub flags: u32,
+        pub partition_id: c_int,
+    }
+
+    #[repr(C)]
+    pub struct vpx_codec_cx_pkt_t {
+        pub kind: c_int,
+        pub data: vpx_pkt_data,
+    }
+
     extern "C" {
         pub fn vpx_codec_vp8_cx() -> *const vpx_codec_iface_t;
+        pub fn vpx_codec_enc_config_default(
+            iface: *const vpx_codec_iface_t,
+            cfg: *mut vpx_codec_enc_cfg_t,
+            usage: c_uint,
+        ) -> c_int;
+        pub fn vpx_codec_enc_init_ver(
+            ctx: *mut vpx_codec_ctx_t,
+            iface: *const vpx_codec_iface_t,
+            cfg: *const vpx_codec_enc_cfg_t,
+            flags: c_long,
+            ver: c_int,
+        ) -> c_int;
+        pub fn vpx_codec_encode(
+            ctx: *mut vpx_codec_ctx_t,
+            img: *const vpx_image_t,
+            pts: i64,
+            duration: c_ulong,
+            flags: c_long,
+            deadline: c_ulong,
+        ) -> c_int;
+        pub fn vpx_codec_get_cx_data(
+            ctx: *mut vpx_codec_ctx_t,
+            iter: *mut *const c_void,
+        ) -> *const vpx_codec_cx_pkt_t;
+        pub fn vpx_codec_destroy(ctx: *mut vpx_codec_ctx_t) -> c_int;
+        pub fn vpx_img_wrap(
+            img: *mut vpx_image_t,
+            fmt: c_uint,
+            d_w: c_uint,
+            d_h: c_uint,
+            stride_align: c_uint,
+            img_data: *mut u8,
+        ) -> *mut vpx_image_t;
     }
-    pub const _VPX_ABI_CHECK: usize = std::mem::size_of::<c_int>() + std::mem::size_of::<c_uint>() + std::mem::size_of::<*const c_void>();
+
+    pub struct LibvpxVp8Encoder {
+        ctx: vpx_codec_ctx_t,
+        width: u16,
+        height: u16,
+        pts: i64,
+    }
+
+    unsafe impl Send for LibvpxVp8Encoder {}
+
+    impl LibvpxVp8Encoder {
+        pub fn new(width: u16, height: u16, bitrate_kbps: u32) -> Result<Self, String> {
+            unsafe {
+                let iface = vpx_codec_vp8_cx();
+                let mut cfg: vpx_codec_enc_cfg_t = std::mem::zeroed();
+                if vpx_codec_enc_config_default(iface, &mut cfg, 0) != 0 {
+                    return Err("vpx_codec_enc_config_default failed".into());
+                }
+                cfg.g_w = width as c_uint;
+                cfg.g_h = height as c_uint;
+                cfg.g_threads = 2;
+                cfg.g_timebase = vpx_rational_t { num: 1, den: 30 };
+                cfg.rc_target_bitrate = bitrate_kbps;
+                cfg.g_lag_in_frames = 0;
+
+                let mut ctx: vpx_codec_ctx_t = std::mem::zeroed();
+                if vpx_codec_enc_init_ver(&mut ctx, iface, &cfg, 0, VPX_ENCODER_ABI_VERSION) != 0 {
+                    return Err("vpx_codec_enc_init_ver failed".into());
+                }
+                Ok(Self {
+                    ctx,
+                    width,
+                    height,
+                    pts: 0,
+                })
+            }
+        }
+
+        pub fn encode_i420(&mut self, i420_buf: &mut [u8], force_kf: bool) -> Result<Vec<u8>, String> {
+            unsafe {
+                let mut img: vpx_image_t = std::mem::zeroed();
+                if vpx_img_wrap(
+                    &mut img,
+                    VPX_IMG_FMT_I420,
+                    self.width as c_uint,
+                    self.height as c_uint,
+                    1,
+                    i420_buf.as_mut_ptr(),
+                )
+                .is_null()
+                {
+                    return Err("vpx_img_wrap failed".into());
+                }
+                let flags = if force_kf { 1 } else { 0 };
+                if vpx_codec_encode(&mut self.ctx, &img, self.pts, 1, flags, VPX_DL_REALTIME) != 0 {
+                    return Err("vpx_codec_encode failed".into());
+                }
+                self.pts += 1;
+
+                let mut iter: *const c_void = std::ptr::null();
+                let mut out = Vec::new();
+                loop {
+                    let pkt = vpx_codec_get_cx_data(&mut self.ctx, &mut iter);
+                    if pkt.is_null() {
+                        break;
+                    }
+                    if (*pkt).kind == VPX_CODEC_CX_FRAME_PKT {
+                        let f = (*pkt).data.frame;
+                        let slice = std::slice::from_raw_parts(f.buf as *const u8, f.sz);
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    impl Drop for LibvpxVp8Encoder {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = vpx_codec_destroy(&mut self.ctx);
+            }
+        }
+    }
 }
 
 /// Encodes dirty 64x64 tiles using Zstd/LZ4 for static UI/text and VP8/YUV420-LZ4 for motion.
@@ -25,6 +294,8 @@ pub struct TileEncoder {
     tile_sub_scratch: Vec<u8>,
     peer_caps: u16,
     low_spec_mode: bool,
+    #[cfg(feature = "libvpx")]
+    vpx_enc: Option<vpx_ffi::LibvpxVp8Encoder>,
 }
 
 impl TileEncoder {
@@ -34,6 +305,8 @@ impl TileEncoder {
             tile_sub_scratch: Vec::with_capacity(64 * 64 * 4),
             peer_caps,
             low_spec_mode,
+            #[cfg(feature = "libvpx")]
+            vpx_enc: None,
         }
     }
 
@@ -51,6 +324,54 @@ impl TileEncoder {
             caps |= CODEC_CAP_VP8;
         }
         caps
+    }
+
+    /// Encodes a coalesced motion macro-rectangle via libvpx VP8 when `--features libvpx` is enabled.
+    #[cfg(feature = "libvpx")]
+    pub fn encode_motion_macro_vp8(
+        &mut self,
+        frame_rgba: &[u8],
+        screen_w: u16,
+        rect: MotionMacroRect,
+        force_kf: bool,
+    ) -> Option<EncodedTile> {
+        if (self.peer_caps & CODEC_CAP_VP8) == 0 || rect.w > 64 || rect.h > 64 {
+            return None;
+        }
+        let stride = (screen_w as usize) * 4;
+        self.tile_rgba_scratch.clear();
+        for row in 0..rect.h as usize {
+            let off = ((rect.y as usize) + row) * stride + (rect.x as usize) * 4;
+            self.tile_rgba_scratch
+                .extend_from_slice(&frame_rgba[off..off + (rect.w as usize) * 4]);
+        }
+        rgba_to_i420(
+            &self.tile_rgba_scratch,
+            rect.w as usize,
+            rect.h as usize,
+            &mut self.tile_sub_scratch,
+        );
+        let reinit = self
+            .vpx_enc
+            .as_ref()
+            .map_or(true, |_| false);
+        if reinit {
+            self.vpx_enc = vpx_ffi::LibvpxVp8Encoder::new(rect.w, rect.h, 800).ok();
+        }
+        let enc = self.vpx_enc.as_mut()?;
+        let data = enc.encode_i420(&mut self.tile_sub_scratch, force_kf).ok()?;
+        if data.is_empty() {
+            return None;
+        }
+        Some(EncodedTile {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w as u8,
+            h: rect.h as u8,
+            codec: TileCodec::Vp8,
+            tile_flags: if force_kf { 0x01 } else { 0x00 },
+            data,
+        })
     }
 
     pub fn encode_tile(&mut self, frame_rgba: &[u8], screen_w: u16, tile: &DirtyTile) -> EncodedTile {
@@ -91,20 +412,38 @@ impl TileEncoder {
             }
         }
 
-        // Motion tile path: YUV 4:2:0 planar chroma subsampling + LZ4 (or libvpx VP8 when enabled)
-        if tile.kind == TileKind::Motion && (self.peer_caps & CODEC_CAP_YUV420_LZ4) != 0 {
-            rgba_to_i420(&self.tile_rgba_scratch, w, h, &mut self.tile_sub_scratch);
-            let compressed = lz4_flex::compress_prepend_size(&self.tile_sub_scratch);
-            if compressed.len() < self.tile_rgba_scratch.len() {
-                return EncodedTile {
-                    x: tile.x,
-                    y: tile.y,
-                    w: tile.w,
-                    h: tile.h,
-                    codec: TileCodec::Yuv420Lz4,
-                    tile_flags,
-                    data: compressed,
-                };
+        // Motion tile path: libvpx VP8 (when enabled) or YUV 4:2:0 planar chroma subsampling + LZ4
+        if tile.kind == TileKind::Motion {
+            #[cfg(feature = "libvpx")]
+            if (self.peer_caps & CODEC_CAP_VP8) != 0 {
+                if let Some(vp8_tile) = self.encode_motion_macro_vp8(
+                    frame_rgba,
+                    screen_w,
+                    MotionMacroRect {
+                        x: tile.x,
+                        y: tile.y,
+                        w: tile.w as u16,
+                        h: tile.h as u16,
+                    },
+                    tile.is_keyframe,
+                ) {
+                    return vp8_tile;
+                }
+            }
+            if (self.peer_caps & CODEC_CAP_YUV420_LZ4) != 0 {
+                rgba_to_i420(&self.tile_rgba_scratch, w, h, &mut self.tile_sub_scratch);
+                let compressed = lz4_flex::compress_prepend_size(&self.tile_sub_scratch);
+                if compressed.len() < self.tile_rgba_scratch.len() {
+                    return EncodedTile {
+                        x: tile.x,
+                        y: tile.y,
+                        w: tile.w,
+                        h: tile.h,
+                        codec: TileCodec::Yuv420Lz4,
+                        tile_flags,
+                        data: compressed,
+                    };
+                }
             }
         }
 

@@ -32,10 +32,24 @@ type WSConn struct {
 	wmu  sync.Mutex
 }
 
-func UpgradeWS(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
+func UpgradeWS(w http.ResponseWriter, r *http.Request, allowedOrigins ...string) (*WSConn, error) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return nil, errors.New("missing websocket upgrade header")
+	}
+	if len(allowedOrigins) > 0 {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		matched := false
+		for _, allowed := range allowedOrigins {
+			if strings.EqualFold(origin, strings.TrimSpace(allowed)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return nil, errors.New("websocket origin rejected")
+		}
 	}
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {

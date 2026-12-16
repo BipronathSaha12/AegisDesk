@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/aegisdesk/server-go/internal/ratelimit"
 	"github.com/aegisdesk/server-go/internal/registry"
 	"github.com/aegisdesk/server-go/internal/relay"
+	"github.com/aegisdesk/server-go/internal/signaling"
 )
 
 func signRegistration(priv ed25519.PrivateKey, deviceID uint32, ts int64) []byte {
@@ -161,5 +165,51 @@ func TestUDPRelayZeroKnowledgeForwarding(t *testing.T) {
 	}
 	if !bytes.Equal(recv[:n], opaqueCipher) {
 		t.Fatalf("relay altered opaque packet")
+	}
+}
+
+func TestHubOriginPinningTrustedProxyAndMetrics(t *testing.T) {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	svc, _ := auth.NewTokenService(secret)
+	reg := registry.NewStore()
+	lim := ratelimit.NewLimiter(10, 2, time.Second, time.Minute)
+	hub := signaling.NewHub(reg, svc, lim, "127.0.0.1:3479", "127.0.0.1:3478")
+	if err := hub.SetSecurityPolicy([]string{"https://app.aegisdesk.local"}, []string{"10.0.0.0/8"}); err != nil {
+		t.Fatalf("policy: %v", err)
+	}
+
+	// Untrusted client cannot spoof X-Forwarded-For
+	rUntrusted := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	rUntrusted.RemoteAddr = "203.0.113.5:1234"
+	rUntrusted.Header.Set("X-Forwarded-For", "198.51.100.99")
+	if got := hub.ClientIP(rUntrusted); got != "203.0.113.5" {
+		t.Fatalf("expected untrusted XFF ignored, got %s", got)
+	}
+
+	// Trusted proxy X-Forwarded-For is honored
+	rTrusted := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	rTrusted.RemoteAddr = "10.1.2.3:443"
+	rTrusted.Header.Set("X-Forwarded-For", "198.51.100.99")
+	if got := hub.ClientIP(rTrusted); got != "198.51.100.99" {
+		t.Fatalf("expected trusted XFF honored, got %s", got)
+	}
+
+	// Disallowed Origin receives 403 Forbidden
+	rBadOrigin := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	rBadOrigin.Header.Set("Upgrade", "websocket")
+	rBadOrigin.Header.Set("Origin", "https://evil.example")
+	rBadOrigin.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	w := httptest.NewRecorder()
+	hub.ServeHTTP(w, rBadOrigin)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for bad origin, got %d", w.Code)
+	}
+
+	// /metrics exposes Prometheus counters including origin rejection
+	rw := httptest.NewRecorder()
+	hub.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rw.Body.String(), "aegis_origin_rejections_total 1") {
+		t.Fatalf("expected origin rejection counter in metrics: %s", rw.Body.String())
 	}
 }

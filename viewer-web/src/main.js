@@ -5,12 +5,14 @@ import {
   pubkeyFingerprintHex,
   randomBytes,
   sha256,
+  signRegistration,
 } from "./crypto/primitives.js";
 import { NoiseXXPeer } from "./crypto/noise_xx.js";
 import {
   CODEC_CAP_LZ4,
   CODEC_CAP_RAW,
   CODEC_CAP_RGB565,
+  CODEC_CAP_VP8,
   CODEC_CAP_YUV420_LZ4,
   OuterType,
   decodeInner,
@@ -24,7 +26,7 @@ import {
 } from "./protocol/wire.js";
 import { CanvasTileRenderer } from "./protocol/tile_decoder.js";
 import { InputController } from "./ui/tablet_input.js";
-import { sendFileInChunks } from "./ui/file_transfer.js";
+import { InboundFileAssembler, sendFileInChunks } from "./ui/file_transfer.js";
 
 const STORAGE_ID_KEY = "aegis_viewer_ed25519_seed_v1";
 const STORAGE_TRUSTED_KEY = "aegis_trusted_devices_v1";
@@ -172,9 +174,24 @@ function computeSas(pkA, pkB) {
   return `${d[0].toString(16).padStart(2, "0")}${d[1].toString(16).padStart(2, "0")}-${d[2].toString(16).padStart(2, "0")}${d[3].toString(16).padStart(2, "0")}`.toUpperCase();
 }
 
+function resolveSignalingUrl() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("signal")) return params.get("signal");
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const host = window.location.hostname || "127.0.0.1";
+  const port = window.location.protocol === "https:" ? "" : ":8080";
+  return `${proto}//${host}${port}/ws`;
+}
+
+function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
 function startConnection(target) {
   const isDirectWs = target.startsWith("ws://") || target.startsWith("wss://");
-  const wsUrl = isDirectWs ? target : "ws://127.0.0.1:8080/ws";
+  const wsUrl = isDirectWs ? target : resolveSignalingUrl();
   const ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
 
@@ -188,6 +205,7 @@ function startConnection(target) {
   let monitorIdx = 0;
   let monitorCount = 1;
   let lowSpec = false;
+  const inboundFiles = new InboundFileAssembler();
 
   elBadge.textContent = "Connecting (Noise_XX)...";
 
@@ -226,17 +244,37 @@ function startConnection(target) {
       const m1 = noisePeer.writeMessage();
       sendRawPacket(encodeOuter(OuterType.NoiseHandshake, sessionId, seqOut++, m1));
     } else {
-      const cleanId = parseInt(target.replace(/[^0-9]/g, ""), 10);
-      targetDeviceId = cleanId;
+      targetDeviceId = parseInt(target.replace(/[^0-9]/g, ""), 10);
       const ts = Math.floor(Date.now() / 1000);
-      ws.send(JSON.stringify({ type: "connect_request", target_id: cleanId, timestamp: ts }));
+      const sig = signRegistration(identity.seed, identity.deviceId, ts);
+      // Register signed Ed25519 identity with server-go before requesting target connection
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          device_id: identity.deviceId,
+          pubkey_b64: bytesToB64(identity.pubKey),
+          sig_b64: bytesToB64(sig),
+          timestamp: ts,
+          display_name: "WebViewer",
+        })
+      );
     }
   };
 
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") {
       const msg = JSON.parse(ev.data);
-      if (msg.type === "session_ready") {
+      if (msg.type === "registered") {
+        const ts = Math.floor(Date.now() / 1000);
+        ws.send(
+          JSON.stringify({
+            type: "connect_request",
+            target_id: targetDeviceId,
+            timestamp: ts,
+            display_name: "WebViewer",
+          })
+        );
+      } else if (msg.type === "session_ready") {
         sessionId = msg.session_id;
         relayTokenBytes = new TextEncoder().encode(msg.relay_token);
         const m1 = noisePeer.writeMessage();
@@ -288,16 +326,28 @@ function startConnection(target) {
           saveTrusted(peerInfo.deviceId, peerInfo.fp, peerInfo.name);
           renderTrusted();
         }
-        // Negotiate browser-supported codecs (LZ4, YUV420-LZ4, RGB565, Raw)
-        sendEncrypted(
-          encodeViewerCaps(CODEC_CAP_RAW | CODEC_CAP_LZ4 | CODEC_CAP_YUV420_LZ4 | CODEC_CAP_RGB565, lowSpec, 30)
-        );
+        // Negotiate browser-supported codecs (LZ4, YUV420-LZ4, RGB565, Raw, plus WebCodecs VP8 if available)
+        let caps = CODEC_CAP_RAW | CODEC_CAP_LZ4 | CODEC_CAP_YUV420_LZ4 | CODEC_CAP_RGB565;
+        if (typeof globalThis.VideoDecoder !== "undefined") {
+          caps |= CODEC_CAP_VP8;
+        }
+        sendEncrypted(encodeViewerCaps(caps, lowSpec, 30));
         showPill();
       } else if (inner.type === "TileDelta") {
         renderer.applyTileDelta(inner);
       } else if (inner.type === "ClipboardSync") {
         navigator.clipboard?.writeText(inner.text);
         showToast("Clipboard synced from host");
+      } else if (inner.type === "FileChunk") {
+        inboundFiles.handleChunk(inner, sendEncrypted, ({ filename, bytes }) => {
+          const blob = new Blob([bytes]);
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = filename;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+          showToast(`Received file: ${filename}`);
+        });
       }
     }
   };

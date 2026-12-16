@@ -9,6 +9,8 @@ import {
   ed25519Verify,
   deriveDeviceId,
   randomBytes,
+  sha256,
+  signRegistration,
 } from "../src/crypto/primitives.js";
 import { NoiseXXPeer } from "../src/crypto/noise_xx.js";
 import {
@@ -16,10 +18,18 @@ import {
   TileCodec,
   decodeInner,
   decodeOuter,
+  encodeFileChunk,
   encodeHandshakeIdentity,
   encodeOuter,
 } from "../src/protocol/wire.js";
 import { decodeTileToRgba } from "../src/protocol/tile_decoder.js";
+import {
+  CHUNK_KIND_ACK,
+  CHUNK_KIND_COMPLETE,
+  CHUNK_KIND_DATA,
+  CHUNK_KIND_OFFER,
+  InboundFileAssembler,
+} from "../src/ui/file_transfer.js";
 
 test("BLAKE2s-256 matches RFC 7693 empty input vector", () => {
   const out = blake2s(new Uint8Array(0));
@@ -83,4 +93,54 @@ test("RGB565 + LZ4 tile decoder decodes reduced color depth tile", () => {
     data: lz4Payload,
   });
   assert.deepEqual(Array.from(rgba), [248, 0, 0, 255, 0, 0, 248, 255]);
+});
+
+test("signRegistration produces valid Ed25519 signature over AEGIS_REGISTER_V1", () => {
+  const seed = randomBytes(32);
+  const pk = ed25519PublicKey(seed);
+  const devId = deriveDeviceId(pk);
+  const ts = 1700000123;
+  const sig = signRegistration(seed, devId, ts);
+
+  const prefix = new TextEncoder().encode("AEGIS_REGISTER_V1");
+  const expectedMsg = new Uint8Array(prefix.length + 12);
+  expectedMsg.set(prefix, 0);
+  const dv = new DataView(expectedMsg.buffer);
+  dv.setUint32(prefix.length, devId, false);
+  dv.setBigUint64(prefix.length + 4, BigInt(ts), false);
+  assert.equal(ed25519Verify(pk, expectedMsg, sig), true);
+});
+
+test("InboundFileAssembler verifies SHA-256 and emits chunk ACKs", () => {
+  const payload = new TextEncoder().encode("aegis bidirectional file transfer test");
+  const digest = sha256(payload);
+  const assembler = new InboundFileAssembler(1024 * 1024);
+  const acks = [];
+  const captureSend = (buf) => {
+    const decoded = decodeInner(buf);
+    if (decoded.type === "FileChunk" && decoded.chunkKind === CHUNK_KIND_ACK) {
+      acks.push(decoded.chunkIndex);
+    }
+  };
+
+  const offer = decodeInner(
+    encodeFileChunk(9, CHUNK_KIND_OFFER, 0, payload.length, digest, new TextEncoder().encode("../evil/doc.txt"))
+  );
+  assembler.handleChunk(offer, captureSend);
+
+  const dataChunk = decodeInner(encodeFileChunk(9, CHUNK_KIND_DATA, 0, payload.length, digest, payload));
+  assembler.handleChunk(dataChunk, captureSend);
+
+  let completed = null;
+  const compChunk = decodeInner(
+    encodeFileChunk(9, CHUNK_KIND_COMPLETE, 1, payload.length, digest, new Uint8Array(0))
+  );
+  assembler.handleChunk(compChunk, captureSend, (res) => {
+    completed = res;
+  });
+
+  assert.ok(completed);
+  assert.equal(completed.filename, ".._evil_doc.txt");
+  assert.deepEqual(completed.bytes, payload);
+  assert.deepEqual(acks, [0, 0, 1]);
 });
