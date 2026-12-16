@@ -1,5 +1,5 @@
 # Build outputs & Rust target artifacts
-/host-rust/target/
+/target/
 **/target/
 *.exe
 *.dll
@@ -7,7 +7,7 @@
 *.so
 *.dylib
 
-# Runtime identity keys, inbox transfers, and local audit logs (NEVER commit)
+# Runtime identity keys, IPC cookies, inbox transfers, and local audit logs (NEVER commit)
 .aegisdesk/
 **/.aegisdesk/
 
