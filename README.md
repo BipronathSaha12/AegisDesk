@@ -18,7 +18,7 @@ For a complete visual walkthrough (connecting on Wi-Fi/LAN, connecting over the 
 
 ---
 
-## How to Use (Like AnyDesk / TeamViewer)
+## How to Use 
 
 ### Share Your Screen (Let Someone Help You)
 1. Open **`AegisDesk.exe`**. Your **9-digit Device ID** and **One-Time PIN** appear on the Home Screen.
