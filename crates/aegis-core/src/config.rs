@@ -27,9 +27,7 @@ pub struct HostConfig {
 
 impl Default for HostConfig {
     fn default() -> Self {
-        let data_dir = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".aegisdesk");
+        let data_dir = default_data_dir();
         Self {
             display_name: default_hostname(),
             signaling_url: "ws://127.0.0.1:8080/ws".to_string(),
@@ -60,6 +58,28 @@ pub fn default_ipc_endpoint() -> String {
         let clean: String = user.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         format!("{base}/aegisdesk-ipc-{clean}.sock")
     }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            return PathBuf::from(local_app_data).join("AegisDesk");
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_data.trim().is_empty() {
+            return PathBuf::from(xdg_data).join("aegisdesk");
+        }
+    } else if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".aegisdesk");
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".aegisdesk")
 }
 
 fn default_hostname() -> String {

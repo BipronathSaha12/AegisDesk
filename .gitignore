@@ -7,6 +7,11 @@
 *.so
 *.dylib
 
+# Allow prebuilt end-user distribution binaries in dist/windows/
+!dist/
+!dist/windows/
+!dist/windows/*.exe
+
 # Runtime identity keys, IPC cookies, inbox transfers, and local audit logs (NEVER commit)
 .aegisdesk/
 **/.aegisdesk/
