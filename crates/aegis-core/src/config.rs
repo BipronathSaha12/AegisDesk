@@ -61,6 +61,20 @@ impl HostConfig {
                 if parsed.data_dir.as_os_str().is_empty() {
                     parsed.data_dir = data_dir.to_path_buf();
                 }
+                if let Some(ref stored) = parsed.unattended_totp_secret_b32 {
+                    if let Some(hex_part) = stored.strip_prefix("DPAPI_HEX:") {
+                        if let Ok(cipher) = hex::decode(hex_part) {
+                            if let Ok((plain, _)) = crate::crypto::secrets::unseal_secret_bytes(&cipher) {
+                                if let Ok(s) = String::from_utf8(plain) {
+                                    parsed.unattended_totp_secret_b32 = Some(s);
+                                }
+                            }
+                        }
+                    } else if cfg!(windows) {
+                        // Migrate legacy plaintext TOTP secret into DPAPI_HEX on Windows
+                        let _ = parsed.save();
+                    }
+                }
                 return parsed;
             }
         }
@@ -71,9 +85,26 @@ impl HostConfig {
 
     pub fn save(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.data_dir)?;
+        let mut to_write = self.clone();
+        if let Some(ref secret) = to_write.unattended_totp_secret_b32 {
+            if !secret.starts_with("DPAPI_HEX:") {
+                if let Ok(sealed) = crate::crypto::secrets::seal_secret_bytes(secret.as_bytes()) {
+                    if sealed.starts_with(b"DPAPI1") {
+                        to_write.unattended_totp_secret_b32 =
+                            Some(format!("DPAPI_HEX:{}", hex::encode(sealed)));
+                    }
+                }
+            }
+        }
         let cfg_path = self.data_dir.join("config.json");
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(cfg_path, json)
+        let json = serde_json::to_string_pretty(&to_write)?;
+        fs::write(&cfg_path, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 }
 

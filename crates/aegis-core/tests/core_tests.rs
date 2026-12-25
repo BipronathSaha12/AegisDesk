@@ -253,12 +253,24 @@ fn test_lan_discovery_sign_verify_and_config_roundtrip() {
     let mut cfg = aegis_core::config::HostConfig::load_or_default(&dir);
     cfg.signaling_url = "wss://relay.example.com/ws".to_string();
     cfg.allow_interactive_consent = true;
+    cfg.unattended_totp_secret_b32 = Some("JBSWY3DPEHPK3PXP".to_string());
     cfg.save().unwrap();
+
+    #[cfg(windows)]
+    {
+        let raw_disk = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(raw_disk.contains("DPAPI_HEX:"));
+        assert!(!raw_disk.contains("JBSWY3DPEHPK3PXP"));
+    }
 
     let reloaded = aegis_core::config::HostConfig::load_or_default(&dir);
     assert_eq!(reloaded.signaling_url, "wss://relay.example.com/ws");
     assert!(reloaded.allow_interactive_consent);
     assert_eq!(reloaded.lan_discovery_port, 3480);
+    assert_eq!(
+        reloaded.unattended_totp_secret_b32.as_deref(),
+        Some("JBSWY3DPEHPK3PXP")
+    );
 
     let id = DeviceIdentity::generate_ephemeral();
     let nonce = 424242u64;

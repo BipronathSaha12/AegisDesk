@@ -15,6 +15,7 @@ import {
   CODEC_CAP_VP8,
   CODEC_CAP_YUV420_LZ4,
   OuterType,
+  ReplayWindow,
   decodeInner,
   decodeOuter,
   encodeAuthChallengeResp,
@@ -23,6 +24,7 @@ import {
   encodeHandshakeIdentity,
   encodeOuter,
   encodeViewerCaps,
+  sanitizeDisplayName,
 } from "./protocol/wire.js";
 import { CanvasTileRenderer } from "./protocol/tile_decoder.js";
 import { InputController } from "./ui/tablet_input.js";
@@ -55,11 +57,12 @@ function loadTrusted() {
 }
 
 function saveTrusted(deviceId, fpHex, name) {
+  const safeName = sanitizeDisplayName(name);
   const list = loadTrusted().filter((d) => d.deviceId !== deviceId);
   list.unshift({
     deviceId,
     fpHex,
-    name: name || "Remote Host",
+    name: safeName,
     lastSeen: new Date().toLocaleDateString(),
   });
   localStorage.setItem(STORAGE_TRUSTED_KEY, JSON.stringify(list.slice(0, 8)));
@@ -111,7 +114,15 @@ function renderTrusted() {
   for (const item of list) {
     const li = document.createElement("li");
     li.className = "trusted-item";
-    li.innerHTML = `<span><strong>${formatDeviceId(item.deviceId)}</strong> · ${item.name}</span><code>${item.fpHex.slice(0, 12)}…</code>`;
+    const leftSpan = document.createElement("span");
+    const strong = document.createElement("strong");
+    strong.textContent = formatDeviceId(item.deviceId);
+    leftSpan.appendChild(strong);
+    leftSpan.appendChild(document.createTextNode(` · ${sanitizeDisplayName(item.name)}`));
+    const codeEl = document.createElement("code");
+    codeEl.textContent = `${String(item.fpHex || "").slice(0, 12)}…`;
+    li.appendChild(leftSpan);
+    li.appendChild(codeEl);
     li.addEventListener("click", () => {
       elRemoteInput.value = formatDeviceId(item.deviceId);
     });
@@ -197,7 +208,9 @@ function startConnection(target) {
 
   let sessionId = 1;
   let seqOut = 1;
+  const replay = new ReplayWindow();
   let noisePeer = new NoiseXXPeer("initiator");
+  let expectedHostPubKey = null;
   let transport = null;
   let relayTokenBytes = null;
   let targetDeviceId = 0;
@@ -277,6 +290,10 @@ function startConnection(target) {
       } else if (msg.type === "session_ready") {
         sessionId = msg.session_id;
         relayTokenBytes = new TextEncoder().encode(msg.relay_token);
+        if (msg.pubkey_b64) {
+          const raw = atob(msg.pubkey_b64);
+          expectedHostPubKey = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+        }
         const m1 = noisePeer.writeMessage();
         sendRawPacket(encodeOuter(OuterType.NoiseHandshake, sessionId, seqOut++, m1));
       } else if (msg.type === "error") {
@@ -287,6 +304,10 @@ function startConnection(target) {
 
     const bin = new Uint8Array(ev.data);
     const outer = decodeOuter(bin);
+    if (outer.outerType === OuterType.RelayKeepalive) return;
+    if (outer.sessionId !== sessionId || !replay.checkAndAccept(outer.seq)) {
+      return;
+    }
 
     if (outer.outerType === OuterType.NoiseHandshake && !transport) {
       noisePeer.readMessage(outer.payload);
@@ -304,12 +325,33 @@ function startConnection(target) {
 
       if (inner.type === "HandshakeIdentity") {
         transport.verifyPeerIdentity(inner.edPubKey, inner.deviceId, inner.sig);
+        if (!isDirectWs && targetDeviceId && inner.deviceId !== targetDeviceId) {
+          elBadge.textContent = "SECURITY ALERT: Target Device ID mismatch";
+          ws.close();
+          return;
+        }
+        if (
+          expectedHostPubKey &&
+          (expectedHostPubKey.length !== inner.edPubKey.length ||
+            !expectedHostPubKey.every((b, idx) => b === inner.edPubKey[idx]))
+        ) {
+          elBadge.textContent = "SECURITY ALERT: Host public key mismatch";
+          ws.close();
+          return;
+        }
         const fp = pubkeyFingerprintHex(inner.edPubKey);
         const sas = computeSas(identity.pubKey, inner.edPubKey);
-        peerInfo = { deviceId: inner.deviceId, fp, name: inner.displayName };
+        const safeName = sanitizeDisplayName(inner.displayName);
+        peerInfo = { deviceId: inner.deviceId, fp, name: safeName };
         elPeerFp.textContent = `${fp.slice(0, 32)}…`;
         elSas.textContent = sas;
-        elAuthErr.classList.add("hidden");
+        const pinned = loadTrusted().find((d) => d.deviceId === inner.deviceId);
+        if (pinned && pinned.fpHex && pinned.fpHex !== fp) {
+          elAuthErr.textContent = `WARNING: Host Key Changed (Possible MITM)! Saved: ${pinned.fpHex.slice(0, 12)}… vs New: ${fp.slice(0, 12)}…`;
+          elAuthErr.classList.remove("hidden");
+        } else {
+          elAuthErr.classList.add("hidden");
+        }
         elAuthModal.classList.remove("hidden");
       } else if (inner.type === "AuthResult") {
         if (inner.status !== 0) {

@@ -3,11 +3,13 @@ use crate::net::session::{run_host_session, HostRuntimeState};
 use crate::safety::consent::ConsentPrompter;
 use quinn::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
 
 /// Builds a lightweight QUIC server endpoint with an ephemeral cert;
@@ -42,13 +44,19 @@ pub async fn run_quic_accept_loop(
     prompter: Arc<dyn ConsentPrompter>,
 ) {
     let mut next_sid: u32 = 10_000;
+    let conn_limit = Arc::new(Semaphore::new(8));
     while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            warn!("QUIC incoming connection limit reached; dropping incoming");
+            continue;
+        };
         let state = state.clone();
         let prompter = prompter.clone();
         next_sid = next_sid.wrapping_add(1).max(1);
         let sid = next_sid;
 
         tokio::spawn(async move {
+            let _permit = permit;
             let conn = match incoming.await {
                 Ok(c) => c,
                 Err(e) => {
@@ -170,10 +178,23 @@ pub async fn run_lan_discovery_responder(
     info!("LAN 9-digit peer discovery responder listening on UDP {}", bind_addr);
 
     let mut buf = [0u8; 512];
+    let mut rate_map: HashMap<IpAddr, Instant> = HashMap::new();
+    let min_interval = Duration::from_millis(150);
     loop {
         let Ok((n, peer_addr)) = sock.recv_from(&mut buf).await else {
             continue;
         };
+        let now = Instant::now();
+        if let Some(last) = rate_map.get(&peer_addr.ip()) {
+            if now.duration_since(*last) < min_interval {
+                continue;
+            }
+        }
+        if rate_map.len() >= 512 {
+            rate_map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        }
+        rate_map.insert(peer_addr.ip(), now);
+
         let Some((target_id, nonce)) = parse_lan_query(&buf[..n]) else {
             continue;
         };

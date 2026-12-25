@@ -37,6 +37,45 @@ export const CODEC_CAP_VP8 = 0x08;
 export const CODEC_CAP_YUV420_LZ4 = 0x10;
 export const CODEC_CAP_RGB565 = 0x20;
 
+export function sanitizeDisplayName(raw) {
+  return String(raw ?? "")
+    .replace(/[<>&"'\x00-\x1f\x7f]/g, "")
+    .trim()
+    .slice(0, 48) || "Remote Host";
+}
+
+export class ReplayWindow {
+  constructor() {
+    this.highestSeq = 0n;
+    this.bitmap = 0n;
+    this.initialized = false;
+  }
+
+  checkAndAccept(seqInput) {
+    const seq = typeof seqInput === "bigint" ? seqInput : BigInt(seqInput);
+    if (seq <= 0n) return false;
+    if (!this.initialized) {
+      this.highestSeq = seq;
+      this.bitmap = 1n;
+      this.initialized = true;
+      return true;
+    }
+    const mask128 = (1n << 128n) - 1n;
+    if (seq > this.highestSeq) {
+      const shift = seq - this.highestSeq;
+      this.bitmap = shift >= 128n ? 1n : (((this.bitmap << shift) | 1n) & mask128);
+      this.highestSeq = seq;
+      return true;
+    }
+    const diff = this.highestSeq - seq;
+    if (diff >= 128n) return false;
+    const bit = 1n << diff;
+    if ((this.bitmap & bit) !== 0n) return false;
+    this.bitmap |= bit;
+    return true;
+  }
+}
+
 export function encodeOuter(outerType, sessionId, seq, payload, flags = 0) {
   if (payload.length > 65500) throw new Error("outer payload oversized");
   const out = new Uint8Array(OUTER_HEADER_LEN + payload.length);

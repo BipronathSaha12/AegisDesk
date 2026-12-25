@@ -154,6 +154,18 @@ func (h *Hub) serveMetrics(w http.ResponseWriter) {
 	)
 }
 
+func isTrustedIP(ip net.IP, trusted []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, netw := range trusted {
+		if netw.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -164,21 +176,16 @@ func (h *Hub) ClientIP(r *http.Request) string {
 	trusted := h.trustedProxies
 	h.mu.RUnlock()
 
-	isTrusted := false
-	if remoteIP != nil {
-		for _, netw := range trusted {
-			if netw.Contains(remoteIP) {
-				isTrusted = true
-				break
-			}
-		}
-	}
-	if isTrusted {
+	if isTrustedIP(remoteIP, trusted) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			candidate := strings.TrimSpace(parts[0])
-			if net.ParseIP(candidate) != nil {
-				return candidate
+			// Walk right-to-left skipping trusted proxy hops to resist client-spoofed headers.
+			for i := len(parts) - 1; i >= 0; i-- {
+				candStr := strings.TrimSpace(parts[i])
+				candIP := net.ParseIP(candStr)
+				if candIP != nil && !isTrustedIP(candIP, trusted) {
+					return candStr
+				}
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
@@ -306,8 +313,12 @@ func (h *Hub) handleRegister(ws *WSConn, ip string, msg signalMsg) *peerConn {
 		ws:       ws,
 	}
 	h.mu.Lock()
+	oldPeer := h.peers[msg.DeviceID]
 	h.peers[msg.DeviceID] = peer
 	h.mu.Unlock()
+	if oldPeer != nil && oldPeer.ws != nil && oldPeer.ws != ws {
+		_ = oldPeer.ws.Close()
+	}
 
 	ack, _ := json.Marshal(signalMsg{
 		Type:     "registered",
@@ -396,8 +407,18 @@ func (h *Hub) handleConnectRequest(src *peerConn, msg signalMsg) {
 }
 
 func (h *Hub) forwardSignal(fromID, targetID uint32, msg signalMsg) {
-	dst := h.getPeer(targetID)
-	if dst == nil {
+	now := time.Now()
+	h.mu.RLock()
+	var paired bool
+	if msg.SessionID != 0 {
+		if sess, ok := h.sessions[msg.SessionID]; ok && !now.After(sess.expiresAt) {
+			paired = (sess.srcID == fromID && sess.dstID == targetID) ||
+				(sess.srcID == targetID && sess.dstID == fromID)
+		}
+	}
+	dst := h.peers[targetID]
+	h.mu.RUnlock()
+	if !paired || dst == nil {
 		return
 	}
 	msg.DeviceID = fromID
@@ -441,20 +462,25 @@ func (h *Hub) handleBinaryRelay(src *peerConn, frame []byte) {
 		return
 	}
 
+	now := time.Now()
 	h.mu.Lock()
 	sess, ok := h.sessions[tok.SessionID]
-	if ok {
-		now := time.Now()
-		if now.Sub(sess.windowAt) >= time.Second {
-			sess.bytesSent = 0
-			sess.windowAt = now
+	if !ok || now.After(sess.expiresAt) {
+		if ok {
+			delete(h.sessions, tok.SessionID)
 		}
-		if sess.bytesSent+int64(len(opaquePayload)) > sess.maxBps {
-			h.mu.Unlock()
-			return
-		}
-		sess.bytesSent += int64(len(opaquePayload))
+		h.mu.Unlock()
+		return
 	}
+	if now.Sub(sess.windowAt) >= time.Second {
+		sess.bytesSent = 0
+		sess.windowAt = now
+	}
+	if sess.bytesSent+int64(len(opaquePayload)) > sess.maxBps {
+		h.mu.Unlock()
+		return
+	}
+	sess.bytesSent += int64(len(opaquePayload))
 	dst := h.peers[dstID]
 	h.mu.Unlock()
 

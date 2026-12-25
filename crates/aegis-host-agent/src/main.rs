@@ -35,6 +35,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
+    let is_helper = args.iter().any(|a| a == "--helper");
+    let helper_session_id = args
+        .iter()
+        .position(|a| a == "--session-id")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse::<u32>().ok());
+    if is_helper {
+        info!(
+            "Starting AegisDesk user-session helper (Windows session_id={:?})",
+            helper_session_id
+        );
+    }
+
     let mut cfg = HostConfig::load_or_default(&default_data_dir());
     if args.iter().any(|a| a == "--low-spec") {
         cfg.low_spec_mode = true;

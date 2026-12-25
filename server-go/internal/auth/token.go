@@ -51,8 +51,10 @@ func (s *TokenService) WithClock(fn func() time.Time) {
 }
 
 func (s *TokenService) Issue(sessionID, srcID, dstID uint32, ttl time.Duration, maxBps int64) (string, RelayToken, error) {
-	if ttl <= 0 || ttl > 5*time.Minute {
+	if ttl <= 0 {
 		ttl = 2 * time.Minute
+	} else if ttl > 30*time.Minute {
+		ttl = 30 * time.Minute
 	}
 	if maxBps <= 0 {
 		maxBps = 2 * 1024 * 1024 // 2 MiB/s default relay cap per session

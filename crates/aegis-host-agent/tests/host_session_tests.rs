@@ -393,3 +393,45 @@ async fn test_interactive_consent_session_without_upfront_pin() {
     let _ = host_task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_host_rejects_mismatched_session_id_envelope() {
+    let dir = std::env::temp_dir().join(format!("aegis_host_sid_{}", rand::random::<u32>()));
+    let mut cfg = HostConfig::default();
+    cfg.data_dir = dir.clone();
+
+    let state = Arc::new(HostRuntimeState::new(
+        DeviceIdentity::generate_ephemeral(),
+        cfg,
+        SessionPinManager::new(),
+        None,
+        UnattendedVerifier::disabled(),
+        Arc::new(AuditLog::open(&dir.join("audit.jsonl")).unwrap()),
+        true,
+        true,
+    ));
+    let prompter = Arc::new(PolicyConsentPrompter {
+        accept: true,
+        max_perms: SessionPermissions::full_control(),
+    });
+    let (to_host_tx, to_host_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (to_viewer_tx, _to_viewer_rx) = mpsc::channel::<Vec<u8>>(8);
+
+    let mut hs = NoiseHandshake::new(Role::Initiator).unwrap();
+    let m1 = hs.write_message(&[]).unwrap();
+    let mut env_buf = Vec::new();
+    OuterEnvelope {
+        outer_type: OuterType::NoiseHandshake,
+        session_id: 999, // Wrong session_id (host expects 77)
+        seq: 1,
+        flags: 0,
+        payload: m1,
+    }
+    .encode(&mut env_buf)
+    .unwrap();
+    to_host_tx.send(env_buf).await.unwrap();
+
+    let res = run_host_session(state, prompter, 77, to_host_rx, to_viewer_tx).await;
+    assert!(res.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

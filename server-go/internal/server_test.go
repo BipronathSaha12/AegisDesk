@@ -187,12 +187,12 @@ func TestHubOriginPinningTrustedProxyAndMetrics(t *testing.T) {
 		t.Fatalf("expected untrusted XFF ignored, got %s", got)
 	}
 
-	// Trusted proxy X-Forwarded-For is honored
+	// Trusted proxy X-Forwarded-For is honored (right-to-left resists client spoofed prefix)
 	rTrusted := httptest.NewRequest(http.MethodGet, "/ws", nil)
 	rTrusted.RemoteAddr = "10.1.2.3:443"
-	rTrusted.Header.Set("X-Forwarded-For", "198.51.100.99")
+	rTrusted.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.99, 10.9.8.7")
 	if got := hub.ClientIP(rTrusted); got != "198.51.100.99" {
-		t.Fatalf("expected trusted XFF honored, got %s", got)
+		t.Fatalf("expected trusted right-most untrusted XFF honored, got %s", got)
 	}
 
 	// Disallowed Origin receives 403 Forbidden

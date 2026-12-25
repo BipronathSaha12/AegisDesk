@@ -7,6 +7,7 @@ use aegis_core::protocol::frame::{
     ControlOp, InnerMessage, InputEvent, OuterEnvelope, OuterType, CODEC_CAP_LZ4, CODEC_CAP_RAW,
     CODEC_CAP_RGB565, CODEC_CAP_YUV420_LZ4, CODEC_CAP_ZSTD, MAX_OUTER_PAYLOAD,
 };
+use aegis_core::protocol::replay::ReplayWindow;
 use aegis_core::transfer::OutboundFileTransfer;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -44,12 +45,14 @@ pub enum ViewerUiEvent {
         peer_name: String,
         peer_fp_hex: String,
         sas_code: String,
+        key_warning: Option<String>,
     },
     NeedPinAuth {
         peer_device_id: u32,
         peer_name: String,
         peer_fp_hex: String,
         sas_code: String,
+        key_warning: Option<String>,
     },
     AuthFailed(String),
     SessionStarted {
@@ -89,6 +92,7 @@ impl ViewerHandle {
         target: String,
         signaling_url: String,
         lan_discovery_port: u16,
+        trusted_pins: Vec<(u32, String)>,
         identity: DeviceIdentity,
         ui_tx: mpsc::UnboundedSender<ViewerUiEvent>,
         egui_ctx: egui::Context,
@@ -99,6 +103,7 @@ impl ViewerHandle {
                 target,
                 signaling_url,
                 lan_discovery_port,
+                trusted_pins,
                 identity,
                 cmd_rx,
                 ui_tx.clone(),
@@ -126,6 +131,8 @@ struct SignalResp {
     session_id: u32,
     #[serde(default)]
     relay_token: String,
+    #[serde(default)]
+    pubkey_b64: String,
     #[serde(default)]
     reason: String,
 }
@@ -225,7 +232,7 @@ async fn connect_quic_p2p(
     Ok(())
 }
 
-async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<SocketAddr> {
+async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<(SocketAddr, [u8; 32])> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let _ = sock.set_broadcast(true);
     let nonce: u64 = rand::random();
@@ -245,7 +252,11 @@ async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<Socket
             Ok(Ok((n, from))) => {
                 if let Ok(reply) = serde_json::from_slice::<LanBeaconReply>(&buf[..n]) {
                     if verify_lan_reply(&reply, target_id, nonce) && reply.quic_port > 0 {
-                        return Some(SocketAddr::new(from.ip(), reply.quic_port));
+                        if let Ok(pk_bytes) = hex::decode(&reply.pubkey_hex) {
+                            if let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes) {
+                                return Some((SocketAddr::new(from.ip(), reply.quic_port), pk_arr));
+                            }
+                        }
                     }
                 }
             }
@@ -264,6 +275,7 @@ async fn run_viewer_session(
     target: String,
     signaling_url: String,
     lan_discovery_port: u16,
+    trusted_pins: Vec<(u32, String)>,
     identity: DeviceIdentity,
     mut cmd_rx: mpsc::Receiver<ViewerCommand>,
     ui_tx: mpsc::UnboundedSender<ViewerUiEvent>,
@@ -273,6 +285,8 @@ async fn run_viewer_session(
     let (net_out_tx, mut net_out_rx) = mpsc::channel::<Vec<u8>>(128);
     let (net_in_tx, mut net_in_rx) = mpsc::channel::<Vec<u8>>(128);
     let mut session_id = 1u32;
+    let mut expected_target_id: Option<u32> = None;
+    let mut expected_host_pk: Option<[u8; 32]> = None;
     let transport_label: String;
 
     if let Some(quic_target) = trimmed.strip_prefix("quic://") {
@@ -318,13 +332,15 @@ async fn run_viewer_session(
         if target_id == identity.device_id {
             return Err("Cannot connect to your own Device ID".into());
         }
+        expected_target_id = Some(target_id);
 
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
             "Searching LAN & relay for {target_id:09}..."
         )));
         egui_ctx.request_repaint();
 
-        if let Some(lan_quic_addr) = discover_lan_peer(target_id, lan_discovery_port).await {
+        if let Some((lan_quic_addr, lan_pk)) = discover_lan_peer(target_id, lan_discovery_port).await {
+            expected_host_pk = Some(lan_pk);
             let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
                 "Found {target_id:09} on LAN ({lan_quic_addr})..."
             )));
@@ -377,6 +393,13 @@ async fn run_viewer_session(
                     } else if parsed.kind == "session_ready" {
                         session_id = parsed.session_id;
                         relay_token = parsed.relay_token.into_bytes();
+                        if !parsed.pubkey_b64.is_empty() {
+                            if let Ok(raw_pk) = B64.decode(&parsed.pubkey_b64) {
+                                if let Ok(pk_arr) = <[u8; 32]>::try_from(raw_pk) {
+                                    expected_host_pk = Some(pk_arr);
+                                }
+                            }
+                        }
                         break;
                     } else if parsed.kind == "error" {
                         return Err(format!("signaling error: {}", parsed.reason).into());
@@ -412,6 +435,7 @@ async fn run_viewer_session(
 
     // Execute Noise_XX_25519_ChaChaPoly_BLAKE2s Initiator Handshake
     let mut hs = NoiseHandshake::new(Role::Initiator)?;
+    let mut replay = ReplayWindow::new();
     let mut seq_out = 1u64;
     let mut enc_buf = Vec::with_capacity(MAX_OUTER_PAYLOAD);
     let mut inner_buf = BytesMut::with_capacity(MAX_OUTER_PAYLOAD);
@@ -443,6 +467,12 @@ async fn run_viewer_session(
 
     let pkt2 = net_in_rx.recv().await.ok_or("peer closed during handshake")?;
     let env2 = OuterEnvelope::decode(&pkt2)?;
+    if env2.outer_type != OuterType::NoiseHandshake
+        || env2.session_id != session_id
+        || !replay.check_and_accept(env2.seq)
+    {
+        return Err("invalid handshake packet 2 envelope/replay".into());
+    }
     hs.read_message(&env2.payload)?;
 
     let m3 = hs.write_message(&[])?;
@@ -457,6 +487,12 @@ async fn run_viewer_session(
 
     let pkt_hid = net_in_rx.recv().await.ok_or("peer closed before identity")?;
     let env_hid = OuterEnvelope::decode(&pkt_hid)?;
+    if env_hid.outer_type != OuterType::NoiseTransport
+        || env_hid.session_id != session_id
+        || !replay.check_and_accept(env_hid.seq)
+    {
+        return Err("invalid host identity envelope/replay".into());
+    }
     noise.decrypt(&env_hid.payload, &mut plain_buf)?;
     let (_, hid_msg) = InnerMessage::decode(&plain_buf)?;
     let (peer_dev_id, peer_fp_hex, peer_name, sas_code) = match hid_msg {
@@ -467,6 +503,19 @@ async fn run_viewer_session(
             display_name,
         } => {
             noise.verify_peer_identity(&ed25519_pk, device_id, &sig)?;
+            if let Some(exp_id) = expected_target_id {
+                if device_id != exp_id {
+                    return Err(format!(
+                        "SECURITY ALERT: Target Device ID mismatch (expected {exp_id:09}, peer proved {device_id:09})"
+                    )
+                    .into());
+                }
+            }
+            if let Some(exp_pk) = expected_host_pk {
+                if ed25519_pk != exp_pk {
+                    return Err("SECURITY ALERT: Host Ed25519 public key does not match discovery/signaling binding".into());
+                }
+            }
             let fp = pubkey_fingerprint_hex(&ed25519_pk);
             let sas = short_auth_code(
                 &Sha256::digest(identity.public_key_bytes()).into(),
@@ -477,30 +526,56 @@ async fn run_viewer_session(
         _ => return Err("expected HandshakeIdentity".into()),
     };
 
-    // Immediately send AnyDesk/TeamViewer-style Interactive Permission Request (auth_mode = 0x00)
-    // so the remote user sees Accept / Reject right away without requiring an upfront PIN.
-    let interactive_req = InnerMessage::AuthChallengeResp {
-        auth_mode: 0x00,
-        requested_perms: PERM_ALL,
-        secret: String::new(),
-        totp_code: [0u8; 8],
-    };
-    noise.encrypt_inner(&interactive_req, 0, &mut inner_buf, &mut cipher_buf)?;
-    send_outer(
-        OuterType::NoiseTransport,
-        cipher_buf.clone(),
-        &mut seq_out,
-        &mut enc_buf,
-        &net_out_tx,
-    )?;
-
-    let _ = ui_tx.send(ViewerUiEvent::WaitingForConsent {
-        peer_device_id: peer_dev_id,
-        peer_name: peer_name.clone(),
-        peer_fp_hex: peer_fp_hex.clone(),
-        sas_code: sas_code.clone(),
+    // TOFU pinning check against trusted_devices
+    let key_warning = trusted_pins.iter().find(|(id, _)| *id == peer_dev_id).and_then(|(_, saved_fp)| {
+        if saved_fp != &peer_fp_hex {
+            Some(format!(
+                "WARNING: Host Key Changed (Possible MITM)! Saved FP: {}..., New FP: {}...",
+                &saved_fp[..16.min(saved_fp.len())],
+                &peer_fp_hex[..16.min(peer_fp_hex.len())]
+            ))
+        } else {
+            None
+        }
     });
-    egui_ctx.request_repaint();
+
+    if key_warning.is_some() {
+        // Hold authentication on TOFU key change until user reviews the MITM warning
+        let _ = ui_tx.send(ViewerUiEvent::NeedPinAuth {
+            peer_device_id: peer_dev_id,
+            peer_name: peer_name.clone(),
+            peer_fp_hex: peer_fp_hex.clone(),
+            sas_code: sas_code.clone(),
+            key_warning: key_warning.clone(),
+        });
+        egui_ctx.request_repaint();
+    } else {
+        // Immediately send AnyDesk/TeamViewer-style Interactive Permission Request (auth_mode = 0x00)
+        // so the remote user sees Accept / Reject right away without requiring an upfront PIN.
+        let interactive_req = InnerMessage::AuthChallengeResp {
+            auth_mode: 0x00,
+            requested_perms: PERM_ALL,
+            secret: String::new(),
+            totp_code: [0u8; 8],
+        };
+        noise.encrypt_inner(&interactive_req, 0, &mut inner_buf, &mut cipher_buf)?;
+        send_outer(
+            OuterType::NoiseTransport,
+            cipher_buf.clone(),
+            &mut seq_out,
+            &mut enc_buf,
+            &net_out_tx,
+        )?;
+
+        let _ = ui_tx.send(ViewerUiEvent::WaitingForConsent {
+            peer_device_id: peer_dev_id,
+            peer_name: peer_name.clone(),
+            peer_fp_hex: peer_fp_hex.clone(),
+            sas_code: sas_code.clone(),
+            key_warning: None,
+        });
+        egui_ctx.request_repaint();
+    }
 
     // Wait for remote host acceptance (or PIN / TOTP fallback if host requires it)
     let mut decoder = TileDecoder::new();
@@ -573,7 +648,13 @@ async fn run_viewer_session(
             maybe_pkt = net_in_rx.recv() => {
                 let Some(pkt) = maybe_pkt else { break; };
                 let Ok(env) = OuterEnvelope::decode(&pkt) else { continue; };
-                if env.outer_type != OuterType::NoiseTransport {
+                if env.outer_type == OuterType::RelayKeepalive {
+                    continue;
+                }
+                if env.outer_type != OuterType::NoiseTransport
+                    || env.session_id != session_id
+                    || !replay.check_and_accept(env.seq)
+                {
                     continue;
                 }
                 if noise.decrypt(&env.payload, &mut plain_buf).is_err() {
@@ -606,6 +687,7 @@ async fn run_viewer_session(
                                 peer_name: peer_name.clone(),
                                 peer_fp_hex: peer_fp_hex.clone(),
                                 sas_code: sas_code.clone(),
+                                key_warning: key_warning.clone(),
                             });
                         } else if status == 0x02 {
                             return Err("Remote user declined the permission request.".into());

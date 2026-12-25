@@ -89,7 +89,11 @@ func main() {
 	defer stunRef.Close()
 
 	hub := signaling.NewHub(reg, tokens, limiter, udpRel.LocalAddr(), stunRef.LocalAddr())
-	if err := hub.SetSecurityPolicy(splitNonEmpty(*allowedOrigins), splitNonEmpty(*trustedProxies)); err != nil {
+	origins := splitNonEmpty(*allowedOrigins)
+	if len(origins) == 0 {
+		log.Println("WARN: AEGIS_ALLOWED_ORIGINS / -allowed-origins is empty; set explicit origins in production to pin browser WebSockets")
+	}
+	if err := hub.SetSecurityPolicy(origins, splitNonEmpty(*trustedProxies)); err != nil {
 		log.Fatalf("invalid security policy: %v", err)
 	}
 

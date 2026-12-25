@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -39,16 +40,18 @@ func UpgradeWS(w http.ResponseWriter, r *http.Request, allowedOrigins ...string)
 	}
 	if len(allowedOrigins) > 0 {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		matched := false
-		for _, allowed := range allowedOrigins {
-			if strings.EqualFold(origin, strings.TrimSpace(allowed)) {
-				matched = true
-				break
+		if origin != "" {
+			matched := false
+			for _, allowed := range allowedOrigins {
+				if strings.EqualFold(origin, strings.TrimSpace(allowed)) {
+					matched = true
+					break
+				}
 			}
-		}
-		if !matched {
-			http.Error(w, "origin not allowed", http.StatusForbidden)
-			return nil, errors.New("websocket origin rejected")
+			if !matched {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return nil, errors.New("websocket origin rejected")
+			}
 		}
 	}
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
@@ -94,12 +97,14 @@ func (c *WSConn) Close() error {
 	return c.conn.Close()
 }
 
-// ReadFrame reads a single WebSocket message frame (supporting fragmented continuation).
+// ReadFrame reads a single WebSocket message frame (supporting fragmented continuation)
+// with a bounded read deadline to prevent Slowloris socket exhaustion.
 func (c *WSConn) ReadFrame() (byte, []byte, error) {
 	var assembled []byte
 	var firstOp byte
 
 	for {
+		_ = c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return 0, nil, err
@@ -167,6 +172,7 @@ func (c *WSConn) ReadFrame() (byte, []byte, error) {
 func (c *WSConn) WriteFrame(opcode byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 
 	n := len(payload)
 	var header [10]byte

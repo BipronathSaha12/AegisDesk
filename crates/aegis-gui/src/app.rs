@@ -34,6 +34,7 @@ struct PinAuthPrompt {
     peer_fp_hex: String,
     sas_code: String,
     waiting_consent: bool,
+    key_warning: Option<String>,
     pin_input: String,
     totp_input: String,
     error: Option<String>,
@@ -112,11 +113,17 @@ impl AegisDesktopApp {
 
     fn start_viewer_connection(&mut self, ctx: &egui::Context, target: String) {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let trusted_pins = self
+            .trusted_devices
+            .iter()
+            .map(|d| (d.device_id, d.fingerprint_hex.clone()))
+            .collect();
         let handle = ViewerHandle::connect(
             &self.rt,
             target,
             self.config.signaling_url.clone(),
             self.config.lan_discovery_port,
+            trusted_pins,
             self.identity.clone(),
             ui_tx,
             ctx.clone(),
@@ -140,6 +147,7 @@ impl AegisDesktopApp {
                     peer_name,
                     peer_fp_hex,
                     sas_code,
+                    key_warning,
                 } => {
                     self.pin_modal = Some(PinAuthPrompt {
                         peer_device_id,
@@ -147,6 +155,7 @@ impl AegisDesktopApp {
                         peer_fp_hex,
                         sas_code,
                         waiting_consent: true,
+                        key_warning,
                         pin_input: String::new(),
                         totp_input: String::new(),
                         error: None,
@@ -157,16 +166,23 @@ impl AegisDesktopApp {
                     peer_name,
                     peer_fp_hex,
                     sas_code,
+                    key_warning,
                 } => {
+                    let err_msg = if key_warning.is_some() {
+                        Some("Key fingerprint changed! Verify SAS out-of-band before authorizing, or Cancel.".into())
+                    } else {
+                        Some("Host requires One-Time PIN or Unattended Password.".into())
+                    };
                     self.pin_modal = Some(PinAuthPrompt {
                         peer_device_id,
                         peer_name,
                         peer_fp_hex,
                         sas_code,
                         waiting_consent: false,
+                        key_warning,
                         pin_input: String::new(),
                         totp_input: String::new(),
-                        error: Some("Host requires One-Time PIN or Unattended Password.".into()),
+                        error: err_msg,
                     });
                 }
                 ViewerUiEvent::AuthFailed(err) => {
@@ -355,6 +371,16 @@ impl eframe::App for AegisDesktopApp {
                     );
                     ui.separator();
 
+                    if let Some(ref warn_txt) = pm.key_warning {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(127, 29, 29))
+                            .rounding(6.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.colored_label(egui::Color32::from_rgb(254, 202, 202), warn_txt);
+                            });
+                        ui.add_space(6.0);
+                    }
                     if pm.waiting_consent {
                         ui.label(
                             egui::RichText::new("Waiting for the remote user to click Accept...")

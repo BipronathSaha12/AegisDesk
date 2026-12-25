@@ -17,12 +17,13 @@ type peerSlot struct {
 }
 
 type udpSession struct {
-	a, b   *peerSlot
-	deviceA uint32
-	deviceB uint32
-	bytes  int64
-	winAt  time.Time
-	maxBps int64
+	a, b      *peerSlot
+	deviceA   uint32
+	deviceB   uint32
+	expiresAt time.Time
+	bytes     int64
+	winAt     time.Time
+	maxBps    int64
 }
 
 // UDPRelay routes opaque encrypted AEGIS-WP/1 UDP packets when direct P2P hole punching is blocked.
@@ -93,18 +94,28 @@ func (r *UDPRelay) ProcessPacket(pkt []byte, srcAddr *net.UDPAddr) bool {
 		return false
 	}
 
+	now := time.Now()
 	r.mu.Lock()
 	sess, ok := r.sessions[tok.SessionID]
 	if !ok {
+		for sid, s := range r.sessions {
+			if now.After(s.expiresAt) {
+				delete(r.sessions, sid)
+			}
+		}
 		sess = &udpSession{
-			deviceA: tok.SrcDeviceID,
-			deviceB: tok.DstDeviceID,
-			winAt:   time.Now(),
-			maxBps:  tok.MaxBytesPerSec,
+			deviceA:   tok.SrcDeviceID,
+			deviceB:   tok.DstDeviceID,
+			expiresAt: time.Unix(tok.ExpiresAtUnix, 0),
+			winAt:     now,
+			maxBps:    tok.MaxBytesPerSec,
 		}
 		r.sessions[tok.SessionID] = sess
+	} else if now.After(sess.expiresAt) {
+		delete(r.sessions, tok.SessionID)
+		r.mu.Unlock()
+		return false
 	}
-	now := time.Now()
 	if now.Sub(sess.winAt) >= time.Second {
 		sess.bytes = 0
 		sess.winAt = now

@@ -35,6 +35,7 @@ pub async fn serve_ipc(
         loop {
             let mut opts = ServerOptions::new();
             opts.first_pipe_instance(first);
+            opts.reject_remote_clients(true);
             first = false;
             let server = match opts.create(&endpoint) {
                 Ok(s) => s,

@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
@@ -55,11 +55,17 @@ pub async fn serve_direct_ws(
         return;
     };
     info!("Direct E2EE WebSocket viewer bridge listening on ws://{}", bind_addr);
+    let conn_limit = Arc::new(Semaphore::new(8));
 
     while let Ok((stream, peer_addr)) = listener.accept().await {
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            warn!("Direct WS connection limit reached; rejecting {}", peer_addr);
+            continue;
+        };
         let state = state.clone();
         let prompter = prompter.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(ws_stream) = accept_async(stream).await else {
                 return;
             };

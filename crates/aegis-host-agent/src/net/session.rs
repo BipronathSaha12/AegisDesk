@@ -118,7 +118,10 @@ pub async fn run_host_session(
     // Receive msg 1 (-> e)
     let pkt1 = inbound_rx.recv().await.ok_or("peer disconnected during handshake msg1")?;
     let env1 = OuterEnvelope::decode(&pkt1)?;
-    if env1.outer_type != OuterType::NoiseHandshake || !replay.check_and_accept(env1.seq) {
+    if env1.outer_type != OuterType::NoiseHandshake
+        || env1.session_id != session_id
+        || !replay.check_and_accept(env1.seq)
+    {
         return Err("invalid handshake packet 1".into());
     }
     hs.read_message(&env1.payload)?;
@@ -130,7 +133,10 @@ pub async fn run_host_session(
     // Receive msg 3 (-> s, se)
     let pkt3 = inbound_rx.recv().await.ok_or("peer disconnected during handshake msg3")?;
     let env3 = OuterEnvelope::decode(&pkt3)?;
-    if env3.outer_type != OuterType::NoiseHandshake || !replay.check_and_accept(env3.seq) {
+    if env3.outer_type != OuterType::NoiseHandshake
+        || env3.session_id != session_id
+        || !replay.check_and_accept(env3.seq)
+    {
         return Err("invalid handshake packet 3".into());
     }
     hs.read_message(&env3.payload)?;
@@ -150,7 +156,10 @@ pub async fn run_host_session(
 
     let peer_id_pkt = inbound_rx.recv().await.ok_or("peer disconnected before identity")?;
     let env_pid = OuterEnvelope::decode(&peer_id_pkt)?;
-    if env_pid.outer_type != OuterType::NoiseTransport || !replay.check_and_accept(env_pid.seq) {
+    if env_pid.outer_type != OuterType::NoiseTransport
+        || env_pid.session_id != session_id
+        || !replay.check_and_accept(env_pid.seq)
+    {
         return Err("invalid identity outer envelope".into());
     }
     noise.decrypt(&env_pid.payload, &mut plain_scratch)?;
@@ -175,7 +184,10 @@ pub async fn run_host_session(
     // 3. Authentication (Single-Use Argon2id PIN OR Unattended Password+TOTP) + Explicit Consent
     let auth_pkt = inbound_rx.recv().await.ok_or("peer disconnected before auth")?;
     let env_auth = OuterEnvelope::decode(&auth_pkt)?;
-    if env_auth.outer_type != OuterType::NoiseTransport || !replay.check_and_accept(env_auth.seq) {
+    if env_auth.outer_type != OuterType::NoiseTransport
+        || env_auth.session_id != session_id
+        || !replay.check_and_accept(env_auth.seq)
+    {
         return Err("invalid auth outer envelope".into());
     }
     noise.decrypt(&env_auth.payload, &mut plain_scratch)?;
@@ -457,7 +469,10 @@ pub async fn run_host_session(
             if env.outer_type == OuterType::RelayKeepalive {
                 continue;
             }
-            if env.outer_type != OuterType::NoiseTransport || !replay.check_and_accept(env.seq) {
+            if env.outer_type != OuterType::NoiseTransport
+                || env.session_id != session_id
+                || !replay.check_and_accept(env.seq)
+            {
                 continue;
             }
             if noise.decrypt(&env.payload, &mut plain_scratch).is_err() {
@@ -627,7 +642,10 @@ pub async fn run_host_session(
                     Some(pkt) => {
                         // Process immediate packet (e.g. responsive input event) on next loop pass
                         if let Ok(env) = OuterEnvelope::decode(&pkt) {
-                            if env.outer_type == OuterType::NoiseTransport && replay.check_and_accept(env.seq) {
+                            if env.outer_type == OuterType::NoiseTransport
+                                && env.session_id == session_id
+                                && replay.check_and_accept(env.seq)
+                            {
                                 if noise.decrypt(&env.payload, &mut plain_scratch).is_ok() {
                                     if let Ok((_, InnerMessage::Input(ev))) = InnerMessage::decode(&plain_scratch) {
                                         let (sw, sh) = capturer.dimensions();

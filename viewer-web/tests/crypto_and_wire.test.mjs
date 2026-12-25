@@ -15,12 +15,14 @@ import {
 import { NoiseXXPeer } from "../src/crypto/noise_xx.js";
 import {
   OuterType,
+  ReplayWindow,
   TileCodec,
   decodeInner,
   decodeOuter,
   encodeFileChunk,
   encodeHandshakeIdentity,
   encodeOuter,
+  sanitizeDisplayName,
 } from "../src/protocol/wire.js";
 import { decodeTileToRgba } from "../src/protocol/tile_decoder.js";
 import {
@@ -143,4 +145,19 @@ test("InboundFileAssembler verifies SHA-256 and emits chunk ACKs", () => {
   assert.equal(completed.filename, ".._evil_doc.txt");
   assert.deepEqual(completed.bytes, payload);
   assert.deepEqual(acks, [0, 0, 1]);
+});
+
+test("sanitizeDisplayName neutralizes XSS payloads and ReplayWindow blocks duplicates", () => {
+  const clean = sanitizeDisplayName('<img src=x onerror="alert(1)">Alice');
+  assert.equal(clean.includes("<"), false);
+  assert.equal(clean.includes(">"), false);
+  assert.equal(clean, "img src=x onerror=alert(1)Alice");
+
+  const rw = new ReplayWindow();
+  assert.equal(rw.checkAndAccept(0), false);
+  assert.equal(rw.checkAndAccept(1), true);
+  assert.equal(rw.checkAndAccept(1), false);
+  assert.equal(rw.checkAndAccept(5), true);
+  assert.equal(rw.checkAndAccept(3), true);
+  assert.equal(rw.checkAndAccept(3), false);
 });
