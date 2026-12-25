@@ -15,7 +15,9 @@ use aegis_core::protocol::frame::{
     InnerMessage, OuterEnvelope, OuterType, CODEC_CAP_LZ4, CODEC_CAP_RAW, MAX_OUTER_PAYLOAD,
 };
 use aegis_core::protocol::replay::ReplayWindow;
-use crate::safety::consent::{prompt_async_with_timeout, ConsentPrompter, ConsentRequest};
+use crate::safety::consent::{
+    prompt_async_with_timeout, ConsentDecision, ConsentPrompter, ConsentRequest,
+};
 use crate::safety::indicator::SessionSafetyIndicator;
 use aegis_core::transfer::FileTransferManager;
 use bytes::BytesMut;
@@ -208,6 +210,31 @@ pub async fn run_host_session(
     }
 
     let auth_ok = match auth_mode {
+        // 0x00: Interactive Consent Mode (AnyDesk/TeamViewer-style: host user decides Accept/Reject)
+        0x00 => {
+            if !state.config.allow_interactive_consent {
+                let res = InnerMessage::AuthResult {
+                    status: 0x04,
+                    granted_perms: 0,
+                    retry_after_ms: 0,
+                    monitor_count: 0,
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                    supported_codecs: 0,
+                };
+                noise.encrypt_inner(&res, 0, &mut inner_scratch, &mut cipher_scratch)?;
+                let _ = send_outer(
+                    OuterType::NoiseTransport,
+                    cipher_scratch.clone(),
+                    &mut seq_out,
+                    &mut encode_scratch,
+                    &outbound_tx,
+                );
+                return Err("interactive consent disabled; PIN or password required".into());
+            }
+            true
+        }
         0x01 => {
             let mut pin_mgr = state.pin_manager.lock().await;
             pin_mgr.verify_and_consume(&secret)
@@ -226,7 +253,13 @@ pub async fn run_host_session(
                     supported_codecs: 0,
                 };
                 noise.encrypt_inner(&res, 0, &mut inner_scratch, &mut cipher_scratch)?;
-                let _ = send_outer(OuterType::NoiseTransport, cipher_scratch.clone(), &mut seq_out, &mut encode_scratch, &outbound_tx);
+                let _ = send_outer(
+                    OuterType::NoiseTransport,
+                    cipher_scratch.clone(),
+                    &mut seq_out,
+                    &mut encode_scratch,
+                    &outbound_tx,
+                );
                 return Err("unattended access disabled".into());
             }
             let totp_str = String::from_utf8_lossy(&totp_code);
@@ -255,24 +288,38 @@ pub async fn run_host_session(
             supported_codecs: 0,
         };
         noise.encrypt_inner(&res, 0, &mut inner_scratch, &mut cipher_scratch)?;
-        let _ = send_outer(OuterType::NoiseTransport, cipher_scratch.clone(), &mut seq_out, &mut encode_scratch, &outbound_tx);
+        let _ = send_outer(
+            OuterType::NoiseTransport,
+            cipher_scratch.clone(),
+            &mut seq_out,
+            &mut encode_scratch,
+            &outbound_tx,
+        );
         return Err("authentication failed".into());
     }
     state.backoff.lock().await.reset(&peer_fp);
 
     let req_perms = SessionPermissions(requested_perms_bits & PERM_ALL);
-    let decision = prompt_async_with_timeout(
-        prompter,
-        ConsentRequest {
-            requester_name: peer_name.clone(),
-            remote_device_id: peer_dev_id,
-            remote_fingerprint_hex: peer_fp.clone(),
-            short_auth_code: sas,
-            requested_perms: req_perms,
-        },
-        Duration::from_secs(30),
-    )
-    .await;
+    let decision = if auth_mode == 0x02 {
+        // Unattended Password + TOTP bypasses interactive host click-through
+        ConsentDecision {
+            accepted: true,
+            granted_perms: req_perms,
+        }
+    } else {
+        prompt_async_with_timeout(
+            prompter,
+            ConsentRequest {
+                requester_name: peer_name.clone(),
+                remote_device_id: peer_dev_id,
+                remote_fingerprint_hex: peer_fp.clone(),
+                short_auth_code: sas,
+                requested_perms: req_perms,
+            },
+            Duration::from_secs(45),
+        )
+        .await
+    };
 
     if !decision.accepted {
         let _ = state.audit.record(

@@ -245,3 +245,151 @@ async fn test_end_to_end_encrypted_tile_streaming_session() {
     assert!(AuditLog::verify_chain(&dir.join("audit.jsonl")).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_interactive_consent_session_without_upfront_pin() {
+    let dir = std::env::temp_dir().join(format!("aegis_host_consent_{}", rand::random::<u32>()));
+    let mut cfg = HostConfig::default();
+    cfg.data_dir = dir.clone();
+    cfg.allow_interactive_consent = true;
+
+    let host_id = DeviceIdentity::generate_ephemeral();
+    let viewer_id = DeviceIdentity::generate_ephemeral();
+    let audit = Arc::new(AuditLog::open(&dir.join("audit.jsonl")).unwrap());
+
+    let state = Arc::new(HostRuntimeState::new(
+        host_id,
+        cfg,
+        SessionPinManager::new(),
+        None,
+        UnattendedVerifier::disabled(),
+        audit,
+        true,
+        true,
+    ));
+    let prompter = Arc::new(PolicyConsentPrompter {
+        accept: true,
+        max_perms: SessionPermissions::full_control(),
+    });
+
+    let (to_host_tx, to_host_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (to_viewer_tx, mut to_viewer_rx) = mpsc::channel::<Vec<u8>>(64);
+
+    let host_task = tokio::spawn(run_host_session(
+        state,
+        prompter,
+        77,
+        to_host_rx,
+        to_viewer_tx,
+    ));
+
+    let mut hs = NoiseHandshake::new(Role::Initiator).unwrap();
+    let mut seq = 1u64;
+    let mut enc_buf = Vec::new();
+    let mut scratch = BytesMut::new();
+    let mut cipher = Vec::new();
+    let send_pkt = |outer_type: OuterType,
+                    payload: Vec<u8>,
+                    seq: &mut u64,
+                    buf: &mut Vec<u8>|
+     -> Vec<u8> {
+        let env = OuterEnvelope {
+            outer_type,
+            session_id: 77,
+            seq: *seq,
+            flags: 0,
+            payload,
+        };
+        *seq += 1;
+        env.encode(buf).unwrap();
+        buf.clone()
+    };
+
+    let m1 = hs.write_message(&[]).unwrap();
+    to_host_tx
+        .send(send_pkt(OuterType::NoiseHandshake, m1, &mut seq, &mut enc_buf))
+        .await
+        .unwrap();
+    let pkt2 = to_viewer_rx.recv().await.unwrap();
+    hs.read_message(&OuterEnvelope::decode(&pkt2).unwrap().payload)
+        .unwrap();
+    let m3 = hs.write_message(&[]).unwrap();
+    to_host_tx
+        .send(send_pkt(OuterType::NoiseHandshake, m3, &mut seq, &mut enc_buf))
+        .await
+        .unwrap();
+
+    let mut noise = hs.into_transport().unwrap();
+    let pkt_hid = to_viewer_rx.recv().await.unwrap();
+    let mut plain = Vec::new();
+    noise
+        .decrypt(&OuterEnvelope::decode(&pkt_hid).unwrap().payload, &mut plain)
+        .unwrap();
+
+    let vid_msg = noise.build_identity_msg(&viewer_id, "ConsentViewer");
+    noise
+        .encrypt_inner(&vid_msg, 1, &mut scratch, &mut cipher)
+        .unwrap();
+    to_host_tx
+        .send(send_pkt(
+            OuterType::NoiseTransport,
+            cipher.clone(),
+            &mut seq,
+            &mut enc_buf,
+        ))
+        .await
+        .unwrap();
+
+    // Empty secret + auth_mode 0x00 triggers host-side Accept/Reject consent dialog directly
+    let auth = InnerMessage::AuthChallengeResp {
+        auth_mode: 0x00,
+        requested_perms: 0x0F,
+        secret: String::new(),
+        totp_code: [0u8; 8],
+    };
+    noise
+        .encrypt_inner(&auth, 2, &mut scratch, &mut cipher)
+        .unwrap();
+    to_host_tx
+        .send(send_pkt(
+            OuterType::NoiseTransport,
+            cipher.clone(),
+            &mut seq,
+            &mut enc_buf,
+        ))
+        .await
+        .unwrap();
+
+    let pkt_res = to_viewer_rx.recv().await.unwrap();
+    noise
+        .decrypt(&OuterEnvelope::decode(&pkt_res).unwrap().payload, &mut plain)
+        .unwrap();
+    let (_, msg_res) = InnerMessage::decode(&plain).unwrap();
+    match msg_res {
+        InnerMessage::AuthResult {
+            status,
+            granted_perms,
+            ..
+        } => {
+            assert_eq!(status, 0);
+            assert_eq!(granted_perms, 0x0F);
+        }
+        _ => panic!("expected AuthResult"),
+    }
+
+    let disc = InnerMessage::Control(ControlOp::Disconnect);
+    noise
+        .encrypt_inner(&disc, 3, &mut scratch, &mut cipher)
+        .unwrap();
+    to_host_tx
+        .send(send_pkt(
+            OuterType::NoiseTransport,
+            cipher,
+            &mut seq,
+            &mut enc_buf,
+        ))
+        .await
+        .unwrap();
+    let _ = host_task.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

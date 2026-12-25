@@ -1,8 +1,10 @@
+use aegis_core::lan_discovery::{parse_lan_query, sign_lan_reply};
 use crate::net::session::{run_host_session, HostRuntimeState};
 use crate::safety::consent::ConsentPrompter;
 use quinn::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -147,4 +149,43 @@ pub async fn punch_udp_hole(
         }
     }
     Err("UDP hole punch timed out (symmetric NAT); falling back to encrypted relay".into())
+}
+
+/// Responds to zero-config LAN UDP broadcast lookups (`AEGIS_WHOIS:<id>:<nonce>`)
+/// with an Ed25519-signed `LanBeaconReply` advertising this host's local QUIC & WS ports.
+pub async fn run_lan_discovery_responder(
+    state: Arc<HostRuntimeState>,
+    ws_port: u16,
+    discovery_port: u16,
+) {
+    let bind_addr = format!("0.0.0.0:{discovery_port}");
+    let sock = match UdpSocket::bind(&bind_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("LAN discovery responder unavailable on {}: {}", bind_addr, e);
+            return;
+        }
+    };
+    let _ = sock.set_broadcast(true);
+    info!("LAN 9-digit peer discovery responder listening on UDP {}", bind_addr);
+
+    let mut buf = [0u8; 512];
+    loop {
+        let Ok((n, peer_addr)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        let Some((target_id, nonce)) = parse_lan_query(&buf[..n]) else {
+            continue;
+        };
+        if target_id != state.identity.device_id {
+            continue;
+        }
+        let quic_port = state.quic_port.load(Ordering::SeqCst);
+        let reply = sign_lan_reply(&state.identity, quic_port, ws_port, nonce, |msg| {
+            state.identity.sign_arbitrary(msg)
+        });
+        if let Ok(payload) = serde_json::to_vec(&reply) {
+            let _ = sock.send_to(&payload, peer_addr).await;
+        }
+    }
 }

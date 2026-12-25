@@ -4,5 +4,6 @@ pub mod crypto;
 pub mod engine;
 pub mod identity;
 pub mod ipc_proto;
+pub mod lan_discovery;
 pub mod protocol;
 pub mod transfer;

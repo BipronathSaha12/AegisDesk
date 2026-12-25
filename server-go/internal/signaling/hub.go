@@ -347,19 +347,25 @@ func (h *Hub) handleConnectRequest(src *peerConn, msg signalMsg) {
 		sessionID = 1
 	}
 
-	tokStr, tok, err := h.tokens.Issue(sessionID, src.deviceID, dst.deviceID, 2*time.Minute, 2*1024*1024)
+	tokStr, tok, err := h.tokens.Issue(sessionID, src.deviceID, dst.deviceID, 30*time.Minute, 8*1024*1024)
 	if err != nil {
 		h.sendErr(src.ws, "token_issue_failed", 0)
 		return
 	}
 
+	now := time.Now()
 	h.mu.Lock()
+	for sid, sess := range h.sessions {
+		if now.After(sess.expiresAt) {
+			delete(h.sessions, sid)
+		}
+	}
 	h.sessions[sessionID] = &activeRelaySession{
 		sessionID: sessionID,
 		srcID:     src.deviceID,
 		dstID:     dst.deviceID,
 		expiresAt: time.Unix(tok.ExpiresAtUnix, 0),
-		windowAt:  time.Now(),
+		windowAt:  now,
 		maxBps:    tok.MaxBytesPerSec,
 	}
 	h.mu.Unlock()

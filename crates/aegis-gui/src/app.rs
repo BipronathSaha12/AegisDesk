@@ -33,6 +33,7 @@ struct PinAuthPrompt {
     peer_name: String,
     peer_fp_hex: String,
     sas_code: String,
+    waiting_consent: bool,
     pin_input: String,
     totp_input: String,
     error: Option<String>,
@@ -53,6 +54,12 @@ pub struct AegisDesktopApp {
     consent_modal: Option<ConsentModalState>,
     pin_modal: Option<PinAuthPrompt>,
 
+    settings_open: bool,
+    settings_signaling: String,
+    settings_allow_consent: bool,
+    settings_low_spec: bool,
+    settings_error: Option<String>,
+
     viewer_handle: Option<ViewerHandle>,
     viewer_rx: Option<mpsc::UnboundedReceiver<ViewerUiEvent>>,
     remote_texture: Option<egui::TextureHandle>,
@@ -72,6 +79,9 @@ impl AegisDesktopApp {
     ) -> Self {
         let trusted_path = config.data_dir.join("trusted_devices.json");
         let trusted_devices = load_trusted(&trusted_path);
+        let settings_signaling = config.signaling_url.clone();
+        let settings_allow_consent = config.allow_interactive_consent;
+        let settings_low_spec = config.low_spec_mode;
         Self {
             rt,
             config,
@@ -85,6 +95,11 @@ impl AegisDesktopApp {
             trusted_path,
             consent_modal: None,
             pin_modal: None,
+            settings_open: false,
+            settings_signaling,
+            settings_allow_consent,
+            settings_low_spec,
+            settings_error: None,
             viewer_handle: None,
             viewer_rx: None,
             remote_texture: None,
@@ -101,6 +116,7 @@ impl AegisDesktopApp {
             &self.rt,
             target,
             self.config.signaling_url.clone(),
+            self.config.lan_discovery_port,
             self.identity.clone(),
             ui_tx,
             ctx.clone(),
@@ -119,6 +135,23 @@ impl AegisDesktopApp {
                 ViewerUiEvent::Connecting(msg) => {
                     self.status_line = msg;
                 }
+                ViewerUiEvent::WaitingForConsent {
+                    peer_device_id,
+                    peer_name,
+                    peer_fp_hex,
+                    sas_code,
+                } => {
+                    self.pin_modal = Some(PinAuthPrompt {
+                        peer_device_id,
+                        peer_name,
+                        peer_fp_hex,
+                        sas_code,
+                        waiting_consent: true,
+                        pin_input: String::new(),
+                        totp_input: String::new(),
+                        error: None,
+                    });
+                }
                 ViewerUiEvent::NeedPinAuth {
                     peer_device_id,
                     peer_name,
@@ -130,9 +163,10 @@ impl AegisDesktopApp {
                         peer_name,
                         peer_fp_hex,
                         sas_code,
+                        waiting_consent: false,
                         pin_input: String::new(),
                         totp_input: String::new(),
-                        error: None,
+                        error: Some("Host requires One-Time PIN or Unattended Password.".into()),
                     });
                 }
                 ViewerUiEvent::AuthFailed(err) => {
@@ -297,17 +331,22 @@ impl eframe::App for AegisDesktopApp {
             }
         }
 
-        // PIN authentication modal (when connecting as viewer)
+        // Waiting for remote consent / PIN authentication modal (when connecting as viewer)
         let mut submit_auth: Option<(String, String)> = None;
         let mut cancel_auth = false;
         if let Some(ref mut pm) = self.pin_modal {
-            egui::Window::new("Verify Host & Authenticate")
+            let title = if pm.waiting_consent {
+                "Waiting for Remote Permission"
+            } else {
+                "Verify Host & Authenticate"
+            };
+            egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_min_width(350.0);
-                    ui.label(format!("Host: {} ({})", pm.peer_name, format_device_id(pm.peer_device_id)));
+                    ui.set_min_width(370.0);
+                    ui.label(format!("Peer: {} ({})", pm.peer_name, format_device_id(pm.peer_device_id)));
                     ui.monospace(format!("Ed25519 FP: {}...", &pm.peer_fp_hex[..24.min(pm.peer_fp_hex.len())]));
                     ui.label(
                         egui::RichText::new(format!("Verification Code (SAS): {}", pm.sas_code))
@@ -315,10 +354,29 @@ impl eframe::App for AegisDesktopApp {
                             .strong(),
                     );
                     ui.separator();
-                    ui.label("One-Time PIN (or Password):");
-                    ui.add(egui::TextEdit::singleline(&mut pm.pin_input).password(true));
-                    ui.label("TOTP 2FA (Unattended Only):");
-                    ui.text_edit_singleline(&mut pm.totp_input);
+
+                    if pm.waiting_consent {
+                        ui.label(
+                            egui::RichText::new("Waiting for the remote user to click Accept...")
+                                .color(egui::Color32::from_rgb(134, 239, 172)),
+                        );
+                        ui.add_space(6.0);
+                        ui.collapsing("Enter PIN / Unattended Password instead", |ui| {
+                            ui.label("One-Time PIN (or Password):");
+                            ui.add(egui::TextEdit::singleline(&mut pm.pin_input).password(true));
+                            ui.label("TOTP 2FA (Unattended Only):");
+                            ui.text_edit_singleline(&mut pm.totp_input);
+                            if ui.button("Send PIN / Password").clicked() {
+                                submit_auth = Some((pm.pin_input.clone(), pm.totp_input.clone()));
+                            }
+                        });
+                    } else {
+                        ui.label("One-Time PIN (or Password):");
+                        ui.add(egui::TextEdit::singleline(&mut pm.pin_input).password(true));
+                        ui.label("TOTP 2FA (Unattended Only):");
+                        ui.text_edit_singleline(&mut pm.totp_input);
+                    }
+
                     if let Some(ref err) = pm.error {
                         ui.colored_label(egui::Color32::LIGHT_RED, err);
                     }
@@ -327,11 +385,77 @@ impl eframe::App for AegisDesktopApp {
                         if ui.button("Cancel").clicked() {
                             cancel_auth = true;
                         }
-                        if ui.button("Authorize Session").clicked() {
+                        if !pm.waiting_consent && ui.button("Authorize Session").clicked() {
                             submit_auth = Some((pm.pin_input.clone(), pm.totp_input.clone()));
                         }
                     });
                 });
+        }
+
+        // Settings Modal (Relay Server URL & Host Policy)
+        if self.settings_open {
+            let mut close_settings = false;
+            let mut save_settings = false;
+            egui::Window::new("Network & Relay Settings")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(400.0);
+                    ui.label("Signaling / Relay Server URL (for connecting across the internet):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_signaling)
+                            .desired_width(380.0)
+                            .hint_text("wss://relay.yourdomain.com/ws or ws://127.0.0.1:8080/ws"),
+                    );
+                    ui.small("On the same Wi-Fi/LAN, 9-digit Device IDs connect directly via UDP discovery without a relay.");
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.settings_allow_consent,
+                        "Allow interactive Accept/Reject requests (no upfront PIN)",
+                    );
+                    ui.checkbox(&mut self.settings_low_spec, "Enable Low-Spec / Office Mode by default");
+                    ui.add_space(4.0);
+                    ui.small(format!("Config file: {}", self.config.data_dir.join("config.json").display()));
+                    if let Some(ref err) = self.settings_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close_settings = true;
+                        }
+                        if ui.button("Save Settings").clicked() {
+                            save_settings = true;
+                        }
+                    });
+                });
+            if close_settings {
+                self.settings_open = false;
+                self.settings_error = None;
+            } else if save_settings {
+                let url = self.settings_signaling.trim().to_string();
+                if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+                    self.settings_error = Some("Relay URL must start with ws:// or wss://".into());
+                } else {
+                    self.config.signaling_url = url;
+                    self.config.allow_interactive_consent = self.settings_allow_consent;
+                    self.config.low_spec_mode = self.settings_low_spec;
+                    match self.config.save() {
+                        Ok(()) => {
+                            self.ipc.send(IpcRequest::SetLowSpec {
+                                enabled: self.settings_low_spec,
+                            });
+                            self.settings_open = false;
+                            self.settings_error = None;
+                            self.toast = Some("Settings saved (restart host daemon if Relay URL changed)".into());
+                        }
+                        Err(e) => {
+                            self.settings_error = Some(format!("Failed to save config.json: {e}"));
+                        }
+                    }
+                }
+            }
         }
         if cancel_auth {
             if let Some(ref h) = self.viewer_handle {
@@ -368,10 +492,17 @@ impl AegisDesktopApp {
                         .show(ui, |ui| {
                             ui.set_width(430.0);
 
-                            // Header + Element 4: Status Badge
+                            // Header + Element 4: Status Badge + Settings
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("AegisDesk").size(20.0).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Settings").clicked() {
+                                        self.settings_signaling = self.config.signaling_url.clone();
+                                        self.settings_allow_consent = self.config.allow_interactive_consent;
+                                        self.settings_low_spec = self.config.low_spec_mode;
+                                        self.settings_error = None;
+                                        self.settings_open = true;
+                                    }
                                     let badge = if let Some(s) = snap {
                                         if s.active_sessions > 0 {
                                             format!("Host Active ({})", s.active_sessions)

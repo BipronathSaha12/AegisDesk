@@ -21,18 +21,18 @@ For a complete visual walkthrough (connecting on Wi-Fi/LAN, connecting over the 
 ## How to Use 
 
 ### Share Your Screen (Let Someone Help You)
-1. Open **`AegisDesk.exe`**. Your **9-digit Device ID** and **One-Time PIN** appear on the Home Screen.
-2. Share your **Device ID** (or `ws://<your-ip>:9001` / `quic://<your-ip>:<port>` on local Wi-Fi) and your **One-Time PIN** with your helper.
-3. When they connect, an **Incoming Remote Session Request** window pops up:
+1. Open **`AegisDesk.exe`**. Your **9-digit Device ID** (plus an optional **One-Time PIN**) appears on the Home Screen.
+2. Share your **9-digit Device ID** with your helper (for example `826-484-737`).
+3. When they click **Connect**, an **Incoming Remote Session Request** window pops up immediately on your screen:
    - Check that the **Verification SAS** code matches what the caller sees.
    - Choose which permissions to grant (**View Screen**, **Keyboard & Mouse Control**, **Clipboard Sync**, **File Transfer**).
-   - Click **Accept Session** (or **Reject**; unaccepted requests auto-reject after 30 seconds).
+   - Click **Accept Session** (or **Reject**; unaccepted requests auto-reject after 45 seconds).
 
 ### Connect to Another Computer
-1. Open **`AegisDesk.exe`** and type the other computer's address in **Remote ID / Address**:
-   - **Same Wi-Fi / LAN (Direct):** `quic://<remote-ip>:<quic-port>` or `ws://<remote-ip>:9001`
-   - **Over the Internet (9-digit ID):** `527-216-384` *(requires the Go signaling/relay server running)*
-2. Click **Connect**, confirm the **SAS** code, enter the host's **One-Time PIN**, and click **Authorize Session**.
+1. Open **`AegisDesk.exe`** and type the other computer's **9-digit Device ID** in **Remote ID / Address** (for example `826-484-737`).
+   - **Same Wi-Fi / LAN:** AegisDesk automatically discovers the peer via signed UDP discovery (port `3480`) and connects directly via QUIC P2P—no IP address or server needed.
+   - **Over the Internet:** Click **Settings** on the Home Screen to point both computers to your hosted `server-go` relay (`wss://relay.yourdomain.com/ws`).
+2. Click **Connect**. Your screen displays *"Waiting for Remote Permission"* while the opposite person clicks **Accept Session** (matching AnyDesk / TeamViewer). You can also optionally switch to PIN or Unattended Password + TOTP authentication.
 
 ### Safety & Controls
 - **Floating Toolbar:** Move your mouse to the top center of the remote screen to switch monitors, toggle **Low-Spec Mode**, switch to **View-Only**, sync clipboard, send files, or **Disconnect**.

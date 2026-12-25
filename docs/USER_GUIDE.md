@@ -36,18 +36,16 @@ When **AegisDesk - Remote Control** opens, you will see a clean single window wi
 
 ## 3. Two Common Ways to Connect
 
-### A. On the Same Wi-Fi / Office Network (No Server Needed)
-1. On the computer you want to control (**Host**), open **`AegisDesk.exe`**. Look below the PIN where it prints:
-   `Local bridges: ws://127.0.0.1:9001 | QUIC :59540`
-2. Find the Host computer's local IP address (for example `192.168.1.25`).
-3. On the second computer (**Viewer**), open **`AegisDesk.exe`**, type either:
-   - `quic://192.168.1.25:59540` *(fastest P2P mode — replace `59540` with the QUIC port shown on the Host)*, **or**
-   - `ws://192.168.1.25:9001` *(direct WebSocket mode)*
-4. Click **Connect**, verify the **Verification Code (SAS)** matches on both screens, enter the Host's **One-Time PIN**, and click **Authorize Session**.
+### A. On the Same Wi-Fi / Office Network (Zero Setup — Just 9-Digit ID)
+1. Open **`AegisDesk.exe`** on both computers (make sure both PCs allow AegisDesk on Windows Private Network Firewall).
+2. Copy the Host computer's **9-digit Device ID** (for example `826-484-737`) and paste it into **Remote ID / Address** on the Viewer computer.
+3. Click **Connect**. AegisDesk automatically finds the peer on your local network via signed UDP discovery (port `3480`) and opens a direct QUIC connection.
+4. Your screen will show **"Waiting for Remote Permission"**, while the Host user immediately sees **Incoming Remote Session Request** and simply clicks **Accept Session**. *(You can also enter `quic://<ip>:<port>` or `ws://<ip>:9001` directly if preferred.)*
 
 ### B. Over the Internet (Using the 9-Digit Device ID)
-1. Both computers must be configured to point to your hosted `server-go` relay address.
-2. Simply enter the Host's **9-digit Device ID** (e.g. `826-484-737`) in **Remote ID / Address** and click **Connect**.
+1. Host a `server-go` signaling/relay server (for example behind TLS at `wss://relay.yourdomain.com/ws`).
+2. On both computers, click **Settings** in the top-right of AegisDesk's Home Screen, enter your Relay URL, and click **Save Settings**. *(Restart AegisDesk once so the background host agent registers with the new Relay URL.)*
+3. Enter the Host's **9-digit Device ID** in **Remote ID / Address** and click **Connect**—the opposite person receives the **Accept Session** prompt automatically.
 
 ---
 

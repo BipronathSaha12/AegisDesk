@@ -1,9 +1,11 @@
 use aegis_core::audit::AuditLog;
-use aegis_core::config::HostConfig;
+use aegis_core::config::{default_data_dir, HostConfig};
 use aegis_core::crypto::auth::{SessionPinManager, UnattendedVerifier};
 use aegis_core::identity::DeviceIdentity;
 use aegis_host_agent::ipc_server::serve_ipc;
-use aegis_host_agent::net::quic::{build_quic_server, run_quic_accept_loop};
+use aegis_host_agent::net::quic::{
+    build_quic_server, run_lan_discovery_responder, run_quic_accept_loop,
+};
 use aegis_host_agent::net::relay_client::{run_signaling_client, serve_direct_ws};
 use aegis_host_agent::net::session::HostRuntimeState;
 use aegis_host_agent::safety::consent::{
@@ -33,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let mut cfg = HostConfig::default();
+    let mut cfg = HostConfig::load_or_default(&default_data_dir());
     if args.iter().any(|a| a == "--low-spec") {
         cfg.low_spec_mode = true;
     }
@@ -138,8 +140,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let st_sig = state.clone();
     let pr_sig = prompter.clone();
+    let sig_url = cfg.signaling_url.clone();
     tokio::spawn(async move {
-        run_signaling_client(cfg.signaling_url, st_sig, pr_sig).await;
+        run_signaling_client(sig_url, st_sig, pr_sig).await;
+    });
+
+    let ws_port = cfg
+        .direct_ws_bind
+        .as_deref()
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.port())
+        .unwrap_or(9001);
+    let st_lan = state.clone();
+    let lan_port = cfg.lan_discovery_port;
+    tokio::spawn(async move {
+        run_lan_discovery_responder(st_lan, ws_port, lan_port).await;
     });
 
     tokio::signal::ctrl_c().await?;

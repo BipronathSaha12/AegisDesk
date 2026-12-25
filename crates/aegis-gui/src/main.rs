@@ -7,7 +7,7 @@ mod toolbar;
 mod tray;
 mod viewer;
 
-use aegis_core::config::HostConfig;
+use aegis_core::config::{default_data_dir, HostConfig};
 use aegis_core::identity::DeviceIdentity;
 use app::AegisDesktopApp;
 use eframe::egui;
@@ -22,7 +22,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let cfg = HostConfig::default();
+    let cfg = HostConfig::load_or_default(&default_data_dir());
     let identity = DeviceIdentity::load_or_generate(&cfg.data_dir.join("identity.key"))
         .expect("failed to load or generate Ed25519 identity");
 

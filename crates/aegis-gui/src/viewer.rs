@@ -2,6 +2,7 @@ use aegis_core::crypto::auth::PERM_ALL;
 use aegis_core::crypto::noise::{NoiseHandshake, NoiseTransport, Role};
 use aegis_core::engine::decoder::TileDecoder;
 use aegis_core::identity::{pubkey_fingerprint_hex, short_auth_code, DeviceIdentity};
+use aegis_core::lan_discovery::{build_lan_query, verify_lan_reply, LanBeaconReply};
 use aegis_core::protocol::frame::{
     ControlOp, InnerMessage, InputEvent, OuterEnvelope, OuterType, CODEC_CAP_LZ4, CODEC_CAP_RAW,
     CODEC_CAP_RGB565, CODEC_CAP_YUV420_LZ4, CODEC_CAP_ZSTD, MAX_OUTER_PAYLOAD,
@@ -38,6 +39,12 @@ pub struct DecodedTilePatch {
 #[derive(Debug)]
 pub enum ViewerUiEvent {
     Connecting(String),
+    WaitingForConsent {
+        peer_device_id: u32,
+        peer_name: String,
+        peer_fp_hex: String,
+        sas_code: String,
+    },
     NeedPinAuth {
         peer_device_id: u32,
         peer_name: String,
@@ -81,16 +88,25 @@ impl ViewerHandle {
         rt: &tokio::runtime::Runtime,
         target: String,
         signaling_url: String,
+        lan_discovery_port: u16,
         identity: DeviceIdentity,
         ui_tx: mpsc::UnboundedSender<ViewerUiEvent>,
         egui_ctx: egui::Context,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCommand>(256);
         rt.spawn(async move {
-            if let Err(e) =
-                run_viewer_session(target, signaling_url, identity, cmd_rx, ui_tx.clone(), egui_ctx.clone()).await
+            if let Err(e) = run_viewer_session(
+                target,
+                signaling_url,
+                lan_discovery_port,
+                identity,
+                cmd_rx,
+                ui_tx.clone(),
+                egui_ctx.clone(),
+            )
+            .await
             {
-                let _ = ui_tx.send(ViewerUiEvent::Disconnected(format!("Disconnected: {e}")));
+                let _ = ui_tx.send(ViewerUiEvent::Disconnected(format!("{e}")));
                 egui_ctx.request_repaint();
             }
         });
@@ -153,9 +169,101 @@ impl ServerCertVerifier for SkipTlsVerify {
     }
 }
 
+async fn connect_quic_p2p(
+    addr: SocketAddr,
+    mut net_out_rx: mpsc::Receiver<Vec<u8>>,
+    net_in_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(SkipTlsVerify))
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"aegis-wp/1".to_vec()];
+
+    let mut ep = Endpoint::client("0.0.0.0:0".parse()?)?;
+    ep.set_default_client_config(ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
+    )));
+
+    let conn = ep.connect(addr, "aegisdesk.local")?.await?;
+    let (mut send_s, mut recv_s) = conn.open_bi().await?;
+
+    tokio::spawn(async move {
+        let _ep = ep;
+        while let Some(pkt) = net_out_rx.recv().await {
+            if pkt.len() > u16::MAX as usize {
+                continue;
+            }
+            let l = (pkt.len() as u16).to_be_bytes();
+            if send_s.write_all(&l).await.is_err() || send_s.write_all(&pkt).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            let mut l = [0u8; 2];
+            if recv_s.read_exact(&mut l).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(l) as usize;
+            if len == 0 || len > 65520 {
+                break;
+            }
+            let mut buf = vec![0u8; len];
+            if recv_s.read_exact(&mut buf).await.is_err() {
+                break;
+            }
+            if net_in_tx.send(buf).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<SocketAddr> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let _ = sock.set_broadcast(true);
+    let nonce: u64 = rand::random();
+    let query = build_lan_query(target_id, nonce);
+    let bcast = SocketAddr::from(([255, 255, 255, 255], discovery_port));
+    let local = SocketAddr::from(([127, 0, 0, 1], discovery_port));
+    let _ = sock.send_to(&query, bcast).await;
+    let _ = sock.send_to(&query, local).await;
+
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(850);
+    let mut resent = false;
+
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem.min(std::time::Duration::from_millis(300)), sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                if let Ok(reply) = serde_json::from_slice::<LanBeaconReply>(&buf[..n]) {
+                    if verify_lan_reply(&reply, target_id, nonce) && reply.quic_port > 0 {
+                        return Some(SocketAddr::new(from.ip(), reply.quic_port));
+                    }
+                }
+            }
+            Err(_) if !resent => {
+                resent = true;
+                let _ = sock.send_to(&query, bcast).await;
+                let _ = sock.send_to(&query, local).await;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 async fn run_viewer_session(
     target: String,
     signaling_url: String,
+    lan_discovery_port: u16,
     identity: DeviceIdentity,
     mut cmd_rx: mpsc::Receiver<ViewerCommand>,
     ui_tx: mpsc::UnboundedSender<ViewerUiEvent>,
@@ -170,56 +278,9 @@ async fn run_viewer_session(
     if let Some(quic_target) = trimmed.strip_prefix("quic://") {
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!("Connecting QUIC P2P to {quic_target}...")));
         egui_ctx.request_repaint();
-
         let addr: SocketAddr = quic_target.parse()?;
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipTlsVerify))
-        .with_no_client_auth();
-        crypto.alpn_protocols = vec![b"aegis-wp/1".to_vec()];
-
-        let mut ep = Endpoint::client("0.0.0.0:0".parse()?)?;
-        ep.set_default_client_config(ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
-        )));
-
-        let conn = ep.connect(addr, "aegisdesk.local")?.await?;
-        let (mut send_s, mut recv_s) = conn.open_bi().await?;
+        connect_quic_p2p(addr, net_out_rx, net_in_tx).await?;
         transport_label = "P2P QUIC (Noise_XX)".to_string();
-
-        tokio::spawn(async move {
-            while let Some(pkt) = net_out_rx.recv().await {
-                if pkt.len() > u16::MAX as usize {
-                    continue;
-                }
-                let l = (pkt.len() as u16).to_be_bytes();
-                if send_s.write_all(&l).await.is_err() || send_s.write_all(&pkt).await.is_err() {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            loop {
-                let mut l = [0u8; 2];
-                if recv_s.read_exact(&mut l).await.is_err() {
-                    break;
-                }
-                let len = u16::from_be_bytes(l) as usize;
-                if len == 0 || len > 65520 {
-                    break;
-                }
-                let mut buf = vec![0u8; len];
-                if recv_s.read_exact(&mut buf).await.is_err() {
-                    break;
-                }
-                if net_in_tx.send(buf).await.is_err() {
-                    break;
-                }
-            }
-        });
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!("Connecting Direct WS to {trimmed}...")));
         egui_ctx.request_repaint();
@@ -247,84 +308,106 @@ async fn run_viewer_session(
             }
         });
     } else {
-        // 9-digit Device ID via Go Signaling & Relay
+        // 9-digit Device ID: try zero-config LAN discovery first, then fallback to Go Signaling & Relay
         let target_id: u32 = trimmed
             .chars()
             .filter(|c| c.is_ascii_digit())
             .collect::<String>()
             .parse()
             .map_err(|_| "Invalid 9-digit Device ID or ws:// / quic:// URL")?;
+        if target_id == identity.device_id {
+            return Err("Cannot connect to your own Device ID".into());
+        }
+
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
-            "Signaling {target_id:09} via {signaling_url}..."
+            "Searching LAN & relay for {target_id:09}..."
         )));
         egui_ctx.request_repaint();
 
-        let (ws, _) = connect_async(&signaling_url).await?;
-        let (mut ws_tx, mut ws_rx) = ws.split();
-        transport_label = "Encrypted Relay (Noise_XX)".to_string();
+        if let Some(lan_quic_addr) = discover_lan_peer(target_id, lan_discovery_port).await {
+            let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
+                "Found {target_id:09} on LAN ({lan_quic_addr})..."
+            )));
+            egui_ctx.request_repaint();
+            connect_quic_p2p(lan_quic_addr, net_out_rx, net_in_tx).await?;
+            transport_label = "LAN P2P QUIC (Noise_XX)".to_string();
+        } else {
+            let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
+                "Signaling {target_id:09} via {signaling_url}..."
+            )));
+            egui_ctx.request_repaint();
 
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let reg = serde_json::json!({
-            "type": "register",
-            "device_id": identity.device_id,
-            "pubkey_b64": B64.encode(identity.public_key_bytes()),
-            "sig_b64": B64.encode(identity.sign_registration(ts)),
-            "timestamp": ts,
-            "display_name": "AegisGUI",
-        });
-        ws_tx.send(Message::Text(reg.to_string())).await?;
+            let (ws, _) = connect_async(&signaling_url).await.map_err(|e| {
+                format!(
+                    "Peer {target_id:09} not found on LAN, and Relay ({signaling_url}) is offline ({e}). Configure your Relay URL in Settings for internet connections, or ensure both PCs are on the same LAN."
+                )
+            })?;
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            transport_label = "Encrypted Relay (Noise_XX)".to_string();
 
-        let relay_token: Vec<u8>;
-        loop {
-            let Some(Ok(msg)) = ws_rx.next().await else {
-                return Err("signaling closed before session_ready".into());
-            };
-            if let Message::Text(txt) = msg {
-                let parsed: SignalResp = serde_json::from_str(&txt)?;
-                if parsed.kind == "registered" {
-                    let req = serde_json::json!({
-                        "type": "connect_request",
-                        "target_id": target_id,
-                        "timestamp": ts,
-                        "display_name": "AegisGUI",
-                    });
-                    ws_tx.send(Message::Text(req.to_string())).await?;
-                } else if parsed.kind == "session_ready" {
-                    session_id = parsed.session_id;
-                    relay_token = parsed.relay_token.into_bytes();
-                    break;
-                } else if parsed.kind == "error" {
-                    return Err(format!("signaling error: {}", parsed.reason).into());
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let reg = serde_json::json!({
+                "type": "register",
+                "device_id": identity.device_id,
+                "pubkey_b64": B64.encode(identity.public_key_bytes()),
+                "sig_b64": B64.encode(identity.sign_registration(ts)),
+                "timestamp": ts,
+                "display_name": "AegisGUI",
+            });
+            ws_tx.send(Message::Text(reg.to_string())).await?;
+
+            let relay_token: Vec<u8>;
+            loop {
+                let Some(Ok(msg)) = ws_rx.next().await else {
+                    return Err("signaling closed before session_ready".into());
+                };
+                if let Message::Text(txt) = msg {
+                    let parsed: SignalResp = serde_json::from_str(&txt)?;
+                    if parsed.kind == "registered" {
+                        let req = serde_json::json!({
+                            "type": "connect_request",
+                            "target_id": target_id,
+                            "timestamp": ts,
+                            "display_name": "AegisGUI",
+                        });
+                        ws_tx.send(Message::Text(req.to_string())).await?;
+                    } else if parsed.kind == "session_ready" {
+                        session_id = parsed.session_id;
+                        relay_token = parsed.relay_token.into_bytes();
+                        break;
+                    } else if parsed.kind == "error" {
+                        return Err(format!("signaling error: {}", parsed.reason).into());
+                    }
                 }
             }
-        }
 
-        tokio::spawn(async move {
-            while let Some(pkt) = net_out_rx.recv().await {
-                let mut wrapped = Vec::with_capacity(2 + relay_token.len() + 4 + pkt.len());
-                wrapped.extend_from_slice(&(relay_token.len() as u16).to_be_bytes());
-                wrapped.extend_from_slice(&relay_token);
-                wrapped.extend_from_slice(&target_id.to_be_bytes());
-                wrapped.extend_from_slice(&pkt);
-                if ws_tx.send(Message::Binary(wrapped)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = ws_rx.next().await {
-                if let Message::Binary(bin) = msg {
-                    if net_in_tx.send(bin).await.is_err() {
+            tokio::spawn(async move {
+                while let Some(pkt) = net_out_rx.recv().await {
+                    let mut wrapped = Vec::with_capacity(2 + relay_token.len() + 4 + pkt.len());
+                    wrapped.extend_from_slice(&(relay_token.len() as u16).to_be_bytes());
+                    wrapped.extend_from_slice(&relay_token);
+                    wrapped.extend_from_slice(&target_id.to_be_bytes());
+                    wrapped.extend_from_slice(&pkt);
+                    if ws_tx.send(Message::Binary(wrapped)).await.is_err() {
                         break;
                     }
-                } else if matches!(msg, Message::Close(_)) {
-                    break;
                 }
-            }
-        });
+            });
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    if let Message::Binary(bin) = msg {
+                        if net_in_tx.send(bin).await.is_err() {
+                            break;
+                        }
+                    } else if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+        }
     }
 
     // Execute Noise_XX_25519_ChaChaPoly_BLAKE2s Initiator Handshake
@@ -394,15 +477,32 @@ async fn run_viewer_session(
         _ => return Err("expected HandshakeIdentity".into()),
     };
 
-    let _ = ui_tx.send(ViewerUiEvent::NeedPinAuth {
+    // Immediately send AnyDesk/TeamViewer-style Interactive Permission Request (auth_mode = 0x00)
+    // so the remote user sees Accept / Reject right away without requiring an upfront PIN.
+    let interactive_req = InnerMessage::AuthChallengeResp {
+        auth_mode: 0x00,
+        requested_perms: PERM_ALL,
+        secret: String::new(),
+        totp_code: [0u8; 8],
+    };
+    noise.encrypt_inner(&interactive_req, 0, &mut inner_buf, &mut cipher_buf)?;
+    send_outer(
+        OuterType::NoiseTransport,
+        cipher_buf.clone(),
+        &mut seq_out,
+        &mut enc_buf,
+        &net_out_tx,
+    )?;
+
+    let _ = ui_tx.send(ViewerUiEvent::WaitingForConsent {
         peer_device_id: peer_dev_id,
         peer_name: peer_name.clone(),
         peer_fp_hex: peer_fp_hex.clone(),
-        sas_code,
+        sas_code: sas_code.clone(),
     });
     egui_ctx.request_repaint();
 
-    // Wait for PIN / TOTP auth from UI & AuthResult from Host
+    // Wait for remote host acceptance (or PIN / TOTP fallback if host requires it)
     let mut decoder = TileDecoder::new();
     let mut authenticated = false;
 
@@ -500,6 +600,15 @@ async fn run_viewer_session(
                                 peer_fp_hex: peer_fp_hex.clone(),
                                 peer_name: peer_name.clone(),
                             });
+                        } else if status == 0x04 {
+                            let _ = ui_tx.send(ViewerUiEvent::NeedPinAuth {
+                                peer_device_id: peer_dev_id,
+                                peer_name: peer_name.clone(),
+                                peer_fp_hex: peer_fp_hex.clone(),
+                                sas_code: sas_code.clone(),
+                            });
+                        } else if status == 0x02 {
+                            return Err("Remote user declined the permission request.".into());
                         } else {
                             let _ = ui_tx.send(ViewerUiEvent::AuthFailed(format!("Authentication rejected (status {status})")));
                         }

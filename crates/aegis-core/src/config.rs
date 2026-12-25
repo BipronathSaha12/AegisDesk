@@ -1,14 +1,21 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Host agent & GUI shared configuration with strict resource ceilings and secure defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostConfig {
     pub display_name: String,
     pub signaling_url: String,
     pub direct_ws_bind: Option<String>,
     pub quic_bind: String,
     pub data_dir: PathBuf,
+    pub lan_discovery_port: u16,
+
+    /// AnyDesk-style interactive permission prompt: when true, incoming peers can request
+    /// screen/control directly via the host Consent Modal without a pre-shared PIN.
+    pub allow_interactive_consent: bool,
 
     /// Low-Spec / Office Mode: reduces FPS cap (15 FPS), lowers idle rate (2 FPS),
     /// prefers RGB565 + LZ4 for static tiles, and hides remote wallpaper during session.
@@ -31,9 +38,11 @@ impl Default for HostConfig {
         Self {
             display_name: default_hostname(),
             signaling_url: "ws://127.0.0.1:8080/ws".to_string(),
-            direct_ws_bind: Some("127.0.0.1:9001".to_string()),
+            direct_ws_bind: Some("0.0.0.0:9001".to_string()),
             quic_bind: "0.0.0.0:0".to_string(),
             data_dir,
+            lan_discovery_port: 3480,
+            allow_interactive_consent: true,
             low_spec_mode: false,
             unattended_enabled: false,
             unattended_password_hash: None,
@@ -41,6 +50,30 @@ impl Default for HostConfig {
             max_capture_buffer_bytes: 32 * 1024 * 1024,
             max_file_transfer_bytes: 256 * 1024 * 1024,
         }
+    }
+}
+
+impl HostConfig {
+    pub fn load_or_default(data_dir: &Path) -> Self {
+        let cfg_path = data_dir.join("config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(mut parsed) = serde_json::from_str::<HostConfig>(&raw) {
+                if parsed.data_dir.as_os_str().is_empty() {
+                    parsed.data_dir = data_dir.to_path_buf();
+                }
+                return parsed;
+            }
+        }
+        let mut def = Self::default();
+        def.data_dir = data_dir.to_path_buf();
+        def
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.data_dir)?;
+        let cfg_path = self.data_dir.join("config.json");
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(cfg_path, json)
     }
 }
 
@@ -60,7 +93,7 @@ pub fn default_ipc_endpoint() -> String {
     }
 }
 
-fn default_data_dir() -> PathBuf {
+pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.trim().is_empty() {

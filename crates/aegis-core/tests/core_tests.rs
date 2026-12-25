@@ -246,3 +246,47 @@ fn test_bidirectional_file_transfer_and_audit_chain() {
     assert!(AuditLog::verify_chain(&audit_path).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_lan_discovery_sign_verify_and_config_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("aegis_core_lan_{}", rand::random::<u32>()));
+    let mut cfg = aegis_core::config::HostConfig::load_or_default(&dir);
+    cfg.signaling_url = "wss://relay.example.com/ws".to_string();
+    cfg.allow_interactive_consent = true;
+    cfg.save().unwrap();
+
+    let reloaded = aegis_core::config::HostConfig::load_or_default(&dir);
+    assert_eq!(reloaded.signaling_url, "wss://relay.example.com/ws");
+    assert!(reloaded.allow_interactive_consent);
+    assert_eq!(reloaded.lan_discovery_port, 3480);
+
+    let id = DeviceIdentity::generate_ephemeral();
+    let nonce = 424242u64;
+    let query = aegis_core::lan_discovery::build_lan_query(id.device_id, nonce);
+    assert_eq!(
+        aegis_core::lan_discovery::parse_lan_query(&query),
+        Some((id.device_id, nonce))
+    );
+
+    let mut reply = aegis_core::lan_discovery::sign_lan_reply(&id, 55123, 9001, nonce, |msg| {
+        id.sign_arbitrary(msg)
+    });
+    assert!(aegis_core::lan_discovery::verify_lan_reply(
+        &reply,
+        id.device_id,
+        nonce
+    ));
+    assert!(!aegis_core::lan_discovery::verify_lan_reply(
+        &reply,
+        id.device_id,
+        nonce + 1
+    ));
+    reply.quic_port = 55999;
+    assert!(!aegis_core::lan_discovery::verify_lan_reply(
+        &reply,
+        id.device_id,
+        nonce
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -101,6 +101,10 @@ impl DeviceIdentity {
         let msg = build_noise_bind_msg(self.device_id, x25519_static_pk, noise_hash);
         self.signing_key.sign(&msg).to_bytes()
     }
+
+    pub fn sign_arbitrary(&self, msg: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(msg).to_bytes()
+    }
 }
 
 pub fn derive_device_id(pubkey: &[u8; 32]) -> u32 {
