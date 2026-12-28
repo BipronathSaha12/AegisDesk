@@ -456,15 +456,18 @@ async fn run_viewer_session(
             let (mut ws_tx, mut ws_rx) = ws.split();
             transport_label = "Encrypted Relay (Noise_XX)".to_string();
 
+            // Use a separate ephemeral Ed25519 identity for the viewer relay socket so it never
+            // evicts our own background host daemon's persistent Device ID in signaling `hub.go`.
+            let relay_identity = DeviceIdentity::generate_ephemeral();
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
             let reg = serde_json::json!({
                 "type": "register",
-                "device_id": identity.device_id,
-                "pubkey_b64": B64.encode(identity.public_key_bytes()),
-                "sig_b64": B64.encode(identity.sign_registration(ts)),
+                "device_id": relay_identity.device_id,
+                "pubkey_b64": B64.encode(relay_identity.public_key_bytes()),
+                "sig_b64": B64.encode(relay_identity.sign_registration(ts)),
                 "timestamp": ts,
                 "display_name": "AegisGUI",
             });
@@ -503,14 +506,26 @@ async fn run_viewer_session(
             }
 
             tokio::spawn(async move {
-                while let Some(pkt) = net_out_rx.recv().await {
-                    let mut wrapped = Vec::with_capacity(2 + relay_token.len() + 4 + pkt.len());
-                    wrapped.extend_from_slice(&(relay_token.len() as u16).to_be_bytes());
-                    wrapped.extend_from_slice(&relay_token);
-                    wrapped.extend_from_slice(&target_id.to_be_bytes());
-                    wrapped.extend_from_slice(&pkt);
-                    if ws_tx.send(Message::Binary(wrapped)).await.is_err() {
-                        break;
+                let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+                ping_tick.tick().await;
+                loop {
+                    tokio::select! {
+                        maybe_pkt = net_out_rx.recv() => {
+                            let Some(pkt) = maybe_pkt else { break; };
+                            let mut wrapped = Vec::with_capacity(2 + relay_token.len() + 4 + pkt.len());
+                            wrapped.extend_from_slice(&(relay_token.len() as u16).to_be_bytes());
+                            wrapped.extend_from_slice(&relay_token);
+                            wrapped.extend_from_slice(&target_id.to_be_bytes());
+                            wrapped.extend_from_slice(&pkt);
+                            if ws_tx.send(Message::Binary(wrapped)).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = ping_tick.tick() => {
+                            if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             });
