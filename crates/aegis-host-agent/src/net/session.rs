@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{info, warn};
 
 pub struct HostRuntimeState {
@@ -42,6 +42,7 @@ pub struct HostRuntimeState {
     pub active_sessions: AtomicU32,
     pub quic_port: AtomicU16,
     pub signaling_connected: AtomicBool,
+    pub signaling_url_tx: watch::Sender<String>,
     pub emergency_kill: AtomicBool,
 }
 
@@ -57,6 +58,7 @@ impl HostRuntimeState {
         headless: bool,
     ) -> Self {
         let low_spec = config.low_spec_mode;
+        let (signaling_url_tx, _rx) = watch::channel(config.signaling_url.clone());
         Self {
             identity,
             config,
@@ -71,6 +73,7 @@ impl HostRuntimeState {
             active_sessions: AtomicU32::new(0),
             quic_port: AtomicU16::new(0),
             signaling_connected: AtomicBool::new(false),
+            signaling_url_tx,
             emergency_kill: AtomicBool::new(false),
         }
     }

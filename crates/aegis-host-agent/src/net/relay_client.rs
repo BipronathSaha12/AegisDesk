@@ -116,13 +116,14 @@ pub async fn serve_direct_ws(
 }
 
 /// Connects to the Go signaling/relay server, registers signed Ed25519 identity,
-/// and dispatches relayed encrypted sessions.
+/// dispatches relayed encrypted sessions, and hot-reloads whenever `url_rx` changes.
 pub async fn run_signaling_client(
-    url: String,
+    mut url_rx: tokio::sync::watch::Receiver<String>,
     state: Arc<HostRuntimeState>,
     prompter: Arc<dyn ConsentPrompter>,
 ) {
     loop {
+        let url = url_rx.borrow_and_update().clone();
         match connect_async(&url).await {
             Ok((ws_stream, _)) => {
                 info!("Connected to Go signaling/relay server at {}", url);
@@ -158,7 +159,19 @@ pub async fn run_signaling_client(
                     }
                 });
 
-                while let Some(Ok(msg)) = ws_rx.next().await {
+                loop {
+                    let msg = tokio::select! {
+                        changed = url_rx.changed() => {
+                            if changed.is_ok() {
+                                info!("Signaling URL changed; reconnecting immediately");
+                            }
+                            break;
+                        }
+                        item = ws_rx.next() => match item {
+                            Some(Ok(m)) => m,
+                            _ => break,
+                        }
+                    };
                     match msg {
                         Message::Text(txt) => {
                             if let Ok(sig) = serde_json::from_str::<SignalMsg>(&txt) {
@@ -246,7 +259,12 @@ pub async fn run_signaling_client(
             }
         }
         state.signaling_connected.store(false, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            _ = url_rx.changed() => {
+                info!("Signaling URL updated; retrying immediately");
+            }
+        }
     }
 }
 

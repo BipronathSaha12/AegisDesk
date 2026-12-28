@@ -17,6 +17,8 @@ pub struct HostStatusSnapshot {
     pub quic_port: u16,
     pub direct_ws: String,
     pub signaling_connected: bool,
+    #[serde(default)]
+    pub signaling_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +38,7 @@ pub enum IpcRequest {
     GetStatus,
     RegeneratePin,
     SetLowSpec { enabled: bool },
+    SetSignalingUrl { url: String },
     EmergencyKill,
     ConsentReply {
         request_id: u64,

@@ -176,11 +176,9 @@ impl ServerCertVerifier for SkipTlsVerify {
     }
 }
 
-async fn connect_quic_p2p(
+async fn open_quic_bi(
     addr: SocketAddr,
-    mut net_out_rx: mpsc::Receiver<Vec<u8>>,
-    net_in_tx: mpsc::Sender<Vec<u8>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Endpoint, quinn::SendStream, quinn::RecvStream), Box<dyn std::error::Error + Send + Sync>> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -195,9 +193,22 @@ async fn connect_quic_p2p(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
     )));
 
-    let conn = ep.connect(addr, "aegisdesk.local")?.await?;
-    let (mut send_s, mut recv_s) = conn.open_bi().await?;
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        ep.connect(addr, "aegisdesk.local")?,
+    )
+    .await??;
+    let (send_s, recv_s) = conn.open_bi().await?;
+    Ok((ep, send_s, recv_s))
+}
 
+fn spawn_quic_bridge(
+    ep: Endpoint,
+    mut send_s: quinn::SendStream,
+    mut recv_s: quinn::RecvStream,
+    mut net_out_rx: mpsc::Receiver<Vec<u8>>,
+    net_in_tx: mpsc::Sender<Vec<u8>>,
+) {
     tokio::spawn(async move {
         let _ep = ep;
         while let Some(pkt) = net_out_rx.recv().await {
@@ -229,32 +240,71 @@ async fn connect_quic_p2p(
             }
         }
     });
-    Ok(())
 }
 
-async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<(SocketAddr, [u8; 32])> {
+fn local_broadcast_targets(discovery_port: u16) -> Vec<SocketAddr> {
+    let mut addrs = vec![
+        SocketAddr::from(([255, 255, 255, 255], discovery_port)),
+        SocketAddr::from(([127, 0, 0, 1], discovery_port)),
+    ];
+    for probe in ["8.8.8.8:80", "192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+        if let Ok(udp) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if udp.connect(probe).is_ok() {
+                if let Ok(SocketAddr::V4(local_v4)) = udp.local_addr() {
+                    let o = local_v4.ip().octets();
+                    if !local_v4.ip().is_loopback() && o[0] != 0 {
+                        let subnet_bcast = SocketAddr::from(([o[0], o[1], o[2], 255], discovery_port));
+                        if !addrs.contains(&subnet_bcast) {
+                            addrs.push(subnet_bcast);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    addrs
+}
+
+fn is_localhost_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
+}
+
+async fn discover_lan_peer(
+    target_id: u32,
+    discovery_port: u16,
+) -> Option<(SocketAddr, u16, [u8; 32])> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let _ = sock.set_broadcast(true);
     let nonce: u64 = rand::random();
     let query = build_lan_query(target_id, nonce);
-    let bcast = SocketAddr::from(([255, 255, 255, 255], discovery_port));
-    let local = SocketAddr::from(([127, 0, 0, 1], discovery_port));
-    let _ = sock.send_to(&query, bcast).await;
-    let _ = sock.send_to(&query, local).await;
+    let targets = local_broadcast_targets(discovery_port);
+    for t in &targets {
+        let _ = sock.send_to(&query, t).await;
+    }
 
     let mut buf = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(850);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
     let mut resent = false;
 
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(rem.min(std::time::Duration::from_millis(300)), sock.recv_from(&mut buf)).await {
+        match tokio::time::timeout(
+            rem.min(std::time::Duration::from_millis(350)),
+            sock.recv_from(&mut buf),
+        )
+        .await
+        {
             Ok(Ok((n, from))) => {
                 if let Ok(reply) = serde_json::from_slice::<LanBeaconReply>(&buf[..n]) {
-                    if verify_lan_reply(&reply, target_id, nonce) && reply.quic_port > 0 {
+                    if verify_lan_reply(&reply, target_id, nonce) {
                         if let Ok(pk_bytes) = hex::decode(&reply.pubkey_hex) {
                             if let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes) {
-                                return Some((SocketAddr::new(from.ip(), reply.quic_port), pk_arr));
+                                return Some((
+                                    SocketAddr::new(from.ip(), reply.quic_port),
+                                    reply.ws_port,
+                                    pk_arr,
+                                ));
                             }
                         }
                     }
@@ -262,8 +312,9 @@ async fn discover_lan_peer(target_id: u32, discovery_port: u16) -> Option<(Socke
             }
             Err(_) if !resent => {
                 resent = true;
-                let _ = sock.send_to(&query, bcast).await;
-                let _ = sock.send_to(&query, local).await;
+                for t in &targets {
+                    let _ = sock.send_to(&query, t).await;
+                }
             }
             _ => break,
         }
@@ -293,7 +344,8 @@ async fn run_viewer_session(
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!("Connecting QUIC P2P to {quic_target}...")));
         egui_ctx.request_repaint();
         let addr: SocketAddr = quic_target.parse()?;
-        connect_quic_p2p(addr, net_out_rx, net_in_tx).await?;
+        let (ep, send_s, recv_s) = open_quic_bi(addr).await?;
+        spawn_quic_bridge(ep, send_s, recv_s, net_out_rx, net_in_tx);
         transport_label = "P2P QUIC (Noise_XX)".to_string();
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         let _ = ui_tx.send(ViewerUiEvent::Connecting(format!("Connecting Direct WS to {trimmed}...")));
@@ -339,24 +391,67 @@ async fn run_viewer_session(
         )));
         egui_ctx.request_repaint();
 
-        if let Some((lan_quic_addr, lan_pk)) = discover_lan_peer(target_id, lan_discovery_port).await {
+        if let Some((lan_quic_addr, lan_ws_port, lan_pk)) =
+            discover_lan_peer(target_id, lan_discovery_port).await
+        {
             expected_host_pk = Some(lan_pk);
             let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
-                "Found {target_id:09} on LAN ({lan_quic_addr})..."
+                "Found {target_id:09} on LAN..."
             )));
             egui_ctx.request_repaint();
-            connect_quic_p2p(lan_quic_addr, net_out_rx, net_in_tx).await?;
-            transport_label = "LAN P2P QUIC (Noise_XX)".to_string();
+            let quic_ok = if lan_quic_addr.port() > 0 {
+                open_quic_bi(lan_quic_addr).await.ok()
+            } else {
+                None
+            };
+            if let Some((ep, send_s, recv_s)) = quic_ok {
+                spawn_quic_bridge(ep, send_s, recv_s, net_out_rx, net_in_tx);
+                transport_label = "LAN P2P QUIC (Noise_XX)".to_string();
+            } else {
+                let lan_ws_url = format!("ws://{}:{lan_ws_port}", lan_quic_addr.ip());
+                let (ws, _) = connect_async(&lan_ws_url).await.map_err(|e| {
+                    format!(
+                        "Found {target_id:09} on LAN ({}), but direct QUIC and WS ({lan_ws_url}) were blocked ({e}). Allow aegisdesk-host.exe through Windows Firewall.",
+                        lan_quic_addr.ip()
+                    )
+                })?;
+                let (mut ws_tx, mut ws_rx) = ws.split();
+                tokio::spawn(async move {
+                    while let Some(pkt) = net_out_rx.recv().await {
+                        if ws_tx.send(Message::Binary(pkt)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some(Ok(msg)) = ws_rx.next().await {
+                        if let Message::Binary(bin) = msg {
+                            if net_in_tx.send(bin).await.is_err() {
+                                break;
+                            }
+                        } else if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                });
+                transport_label = "LAN Direct WS (Noise_XX)".to_string();
+            }
         } else {
             let _ = ui_tx.send(ViewerUiEvent::Connecting(format!(
-                "Signaling {target_id:09} via {signaling_url}..."
+                "Contacting relay..."
             )));
             egui_ctx.request_repaint();
 
             let (ws, _) = connect_async(&signaling_url).await.map_err(|e| {
-                format!(
-                    "Peer {target_id:09} not found on LAN, and Relay ({signaling_url}) is offline ({e}). Configure your Relay URL in Settings for internet connections, or ensure both PCs are on the same LAN."
-                )
+                if is_localhost_url(&signaling_url) {
+                    format!(
+                        "Peer {target_id:09} not found on this Wi-Fi/LAN. For different Wi-Fi networks, deploy server-go and set your wss:// Relay URL in Settings (localhost only works on this PC)."
+                    )
+                } else {
+                    format!(
+                        "Peer {target_id:09} not found on LAN, and Relay ({signaling_url}) is unreachable ({e})."
+                    )
+                }
             })?;
             let (mut ws_tx, mut ws_rx) = ws.split();
             transport_label = "Encrypted Relay (Noise_XX)".to_string();

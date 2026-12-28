@@ -1,0 +1,7 @@
+# Replace relay.yourdomain.com with your real domain pointed at this VPS IP.
+# Copy this file to "Caddyfile" before running: docker compose up -d --build
+# Caddy automatically provisions HTTPS/TLS certificates for wss://relay.yourdomain.com/ws
+
+relay.yourdomain.com {
+    reverse_proxy relay:8080
+}

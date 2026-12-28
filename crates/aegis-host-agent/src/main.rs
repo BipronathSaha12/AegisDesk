@@ -131,7 +131,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
 
-    if let Ok(quic_ep) = build_quic_server(cfg.quic_bind.parse()?) {
+    let quic_bind_addr: std::net::SocketAddr = cfg
+        .quic_bind
+        .parse()
+        .unwrap_or_else(|_| "0.0.0.0:3481".parse().unwrap());
+    let quic_ep_res = build_quic_server(quic_bind_addr)
+        .or_else(|_| build_quic_server("0.0.0.0:0".parse().unwrap()));
+    if let Ok(quic_ep) = quic_ep_res {
         if let Ok(addr) = quic_ep.local_addr() {
             state.quic_port.store(addr.port(), Ordering::SeqCst);
             info!("QUIC P2P endpoint listening at {}", addr);
@@ -153,9 +159,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let st_sig = state.clone();
     let pr_sig = prompter.clone();
-    let sig_url = cfg.signaling_url.clone();
+    let sig_url_rx = state.signaling_url_tx.subscribe();
     tokio::spawn(async move {
-        run_signaling_client(sig_url, st_sig, pr_sig).await;
+        run_signaling_client(sig_url_rx, st_sig, pr_sig).await;
     });
 
     let ws_port = cfg

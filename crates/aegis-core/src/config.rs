@@ -39,7 +39,7 @@ impl Default for HostConfig {
             display_name: default_hostname(),
             signaling_url: "ws://127.0.0.1:8080/ws".to_string(),
             direct_ws_bind: Some("0.0.0.0:9001".to_string()),
-            quic_bind: "0.0.0.0:0".to_string(),
+            quic_bind: "0.0.0.0:3481".to_string(),
             data_dir,
             lan_discovery_port: 3480,
             allow_interactive_consent: true,

@@ -1,0 +1,33 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      # Generate with: openssl rand -hex 32
+      AEGIS_RELAY_SECRET_HEX: "${AEGIS_RELAY_SECRET_HEX}"
+      # Optional: restrict browser viewer origins (comma-separated)
+      AEGIS_ALLOWED_ORIGINS: "${AEGIS_ALLOWED_ORIGINS:-}"
+      # Trust Caddy proxy inside Docker bridge subnet for accurate per-IP rate limits
+      AEGIS_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12,10.0.0.0/8"
+    ports:
+      - "3478:3478/udp"   # STUN endpoint reflector
+      - "3479:3479/udp"   # Encrypted UDP relay fallback
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - relay
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

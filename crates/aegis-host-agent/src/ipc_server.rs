@@ -156,6 +156,7 @@ async fn handle_ipc_stream<S>(
                         .map(|a| format!("ws://{a}"))
                         .unwrap_or_default(),
                     signaling_connected: state.signaling_connected.load(Ordering::SeqCst),
+                    signaling_url: state.signaling_url_tx.borrow().clone(),
                 })
             }
             IpcRequest::RegeneratePin => {
@@ -182,11 +183,24 @@ async fn handle_ipc_stream<S>(
                         .map(|a| format!("ws://{a}"))
                         .unwrap_or_default(),
                     signaling_connected: state.signaling_connected.load(Ordering::SeqCst),
+                    signaling_url: state.signaling_url_tx.borrow().clone(),
                 })
             }
             IpcRequest::SetLowSpec { enabled } => {
                 state.low_spec_override.store(enabled, Ordering::SeqCst);
                 IpcResponse::Ok
+            }
+            IpcRequest::SetSignalingUrl { url } => {
+                let trimmed = url.trim().to_string();
+                if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+                    state.signaling_connected.store(false, Ordering::SeqCst);
+                    let _ = state.signaling_url_tx.send(trimmed);
+                    IpcResponse::Ok
+                } else {
+                    IpcResponse::Err {
+                        message: "signaling url must start with ws:// or wss://".into(),
+                    }
+                }
             }
             IpcRequest::EmergencyKill => {
                 state.emergency_kill.store(true, Ordering::SeqCst);

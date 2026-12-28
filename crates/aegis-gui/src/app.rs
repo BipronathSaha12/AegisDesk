@@ -49,6 +49,7 @@ pub struct AegisDesktopApp {
     screen: ScreenState,
     remote_input: String,
     status_line: String,
+    error_banner: Option<String>,
     trusted_devices: Vec<TrustedDeviceEntry>,
     trusted_path: PathBuf,
 
@@ -91,7 +92,8 @@ impl AegisDesktopApp {
             tray,
             screen: ScreenState::Home,
             remote_input: String::new(),
-            status_line: "Noise_XX E2EE Ready".to_string(),
+            status_line: "Ready".to_string(),
+            error_banner: None,
             trusted_devices,
             trusted_path,
             consent_modal: None,
@@ -112,6 +114,8 @@ impl AegisDesktopApp {
     }
 
     fn start_viewer_connection(&mut self, ctx: &egui::Context, target: String) {
+        self.error_banner = None;
+        self.status_line = "Connecting...".to_string();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let trusted_pins = self
             .trusted_devices
@@ -272,7 +276,13 @@ impl AegisDesktopApp {
             self.viewer_rx = None;
             self.pin_modal = None;
             self.remote_texture = None;
-            self.status_line = reason;
+            if reason == "Session closed" {
+                self.status_line = "Ready".to_string();
+                self.error_banner = None;
+            } else {
+                self.status_line = "Connection Failed".to_string();
+                self.error_banner = Some(reason);
+            }
         }
     }
 
@@ -435,6 +445,16 @@ impl eframe::App for AegisDesktopApp {
                             .hint_text("wss://relay.yourdomain.com/ws or ws://127.0.0.1:8080/ws"),
                     );
                     ui.small("On the same Wi-Fi/LAN, 9-digit Device IDs connect directly via UDP discovery without a relay.");
+                    let lower_sig = self.settings_signaling.to_ascii_lowercase();
+                    if lower_sig.contains("://127.0.0.1")
+                        || lower_sig.contains("://localhost")
+                        || lower_sig.contains("://[::1]")
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(251, 191, 36),
+                            "⚠ localhost only reaches a relay on THIS PC. For different Wi-Fi networks, deploy server-go and enter wss://your-domain/ws.",
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.checkbox(
                         &mut self.settings_allow_consent,
@@ -464,7 +484,7 @@ impl eframe::App for AegisDesktopApp {
                 if !(url.starts_with("ws://") || url.starts_with("wss://")) {
                     self.settings_error = Some("Relay URL must start with ws:// or wss://".into());
                 } else {
-                    self.config.signaling_url = url;
+                    self.config.signaling_url = url.clone();
                     self.config.allow_interactive_consent = self.settings_allow_consent;
                     self.config.low_spec_mode = self.settings_low_spec;
                     match self.config.save() {
@@ -472,9 +492,11 @@ impl eframe::App for AegisDesktopApp {
                             self.ipc.send(IpcRequest::SetLowSpec {
                                 enabled: self.settings_low_spec,
                             });
+                            self.ipc.send(IpcRequest::SetSignalingUrl { url });
                             self.settings_open = false;
                             self.settings_error = None;
-                            self.toast = Some("Settings saved (restart host daemon if Relay URL changed)".into());
+                            self.error_banner = None;
+                            self.toast = Some("Settings saved & applied live!".into());
                         }
                         Err(e) => {
                             self.settings_error = Some(format!("Failed to save config.json: {e}"));
@@ -516,9 +538,9 @@ impl AegisDesktopApp {
                         .rounding(14.0)
                         .inner_margin(24.0)
                         .show(ui, |ui| {
-                            ui.set_width(430.0);
+                            ui.set_width(470.0);
 
-                            // Header + Element 4: Status Badge + Settings
+                            // Header + Compact Status Badge + Settings (prevents horizontal overflow)
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("AegisDesk").size(20.0).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -529,19 +551,23 @@ impl AegisDesktopApp {
                                         self.settings_error = None;
                                         self.settings_open = true;
                                     }
-                                    let badge = if let Some(s) = snap {
+                                    let (badge, badge_color) = if self.error_banner.is_some() {
+                                        ("Connection Failed", egui::Color32::from_rgb(248, 113, 113))
+                                    } else if let Some(s) = snap {
                                         if s.active_sessions > 0 {
-                                            format!("Host Active ({})", s.active_sessions)
+                                            ("Session Active", egui::Color32::from_rgb(56, 189, 248))
+                                        } else if s.signaling_connected {
+                                            ("Relay Online", egui::Color32::from_rgb(134, 239, 172))
                                         } else {
-                                            self.status_line.clone()
+                                            ("LAN Ready", egui::Color32::from_rgb(251, 191, 36))
                                         }
                                     } else {
-                                        "Starting Host Daemon...".to_string()
+                                        ("Starting...", egui::Color32::GRAY)
                                     };
                                     ui.label(
                                         egui::RichText::new(badge)
                                             .size(12.0)
-                                            .color(egui::Color32::from_rgb(134, 239, 172)),
+                                            .color(badge_color),
                                     );
                                 });
                             });
@@ -580,10 +606,22 @@ impl AegisDesktopApp {
                                         self.ipc.send(IpcRequest::SetLowSpec { enabled: low_spec });
                                     }
                                 });
+                                let lan_ip = detect_local_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
                                 ui.small(format!(
-                                    "Local bridges: ws://127.0.0.1:9001 | QUIC :{}",
+                                    "LAN: ws://{lan_ip}:9001 | QUIC :{}",
                                     s.quic_port
                                 ));
+                                let relay_txt = if s.signaling_connected {
+                                    format!("Relay: Connected ({})", self.config.signaling_url)
+                                } else {
+                                    format!("Relay: Offline ({}) — same Wi-Fi only", self.config.signaling_url)
+                                };
+                                let relay_col = if s.signaling_connected {
+                                    egui::Color32::from_rgb(134, 239, 172)
+                                } else {
+                                    egui::Color32::from_rgb(251, 191, 36)
+                                };
+                                ui.add(egui::Label::new(egui::RichText::new(relay_txt).size(11.0).color(relay_col)).wrap());
                             }
 
                             ui.add_space(18.0);
@@ -613,6 +651,38 @@ impl AegisDesktopApp {
                             if trigger_connect && !self.remote_input.trim().is_empty() {
                                 let t = self.remote_input.trim().to_string();
                                 self.start_viewer_connection(ctx, t);
+                            }
+
+                            if self.status_line == "Connecting..." {
+                                ui.add_space(8.0);
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(56, 189, 248),
+                                    "Connecting to remote peer...",
+                                );
+                            }
+
+                            if let Some(err_txt) = self.error_banner.clone() {
+                                ui.add_space(10.0);
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(69, 10, 10))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(239, 68, 68)))
+                                    .rounding(8.0)
+                                    .inner_margin(10.0)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(450.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(err_txt)
+                                                    .size(12.0)
+                                                    .color(egui::Color32::from_rgb(254, 202, 202)),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.error_banner = None;
+                                        }
+                                    });
                             }
 
                             ui.add_space(18.0);
@@ -768,6 +838,15 @@ impl AegisDesktopApp {
                     });
                 }
             });
+    }
+}
+
+fn detect_local_lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()? {
+        std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
+        _ => None,
     }
 }
 
