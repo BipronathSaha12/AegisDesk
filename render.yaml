@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: aegisdesk-relay
+    runtime: docker
+    plan: free
+    rootDir: server-go
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: AEGIS_RELAY_SECRET
+        generateValue: true
+      - key: AEGIS_TRUSTED_PROXIES
+        value: 127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16

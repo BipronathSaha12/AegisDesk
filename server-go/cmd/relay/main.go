@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"flag"
 	"log"
@@ -22,7 +23,15 @@ import (
 )
 
 func main() {
-	httpAddr := flag.String("http-addr", ":8080", "Signaling & WS relay listen address")
+	defaultHTTPAddr := ":8080"
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		if strings.HasPrefix(port, ":") {
+			defaultHTTPAddr = port
+		} else {
+			defaultHTTPAddr = ":" + port
+		}
+	}
+	httpAddr := flag.String("http-addr", defaultHTTPAddr, "Signaling & WS relay listen address")
 	udpRelayAddr := flag.String("udp-relay-addr", ":3479", "Encrypted UDP relay listen address")
 	stunAddr := flag.String("stun-addr", ":3478", "STUN UDP endpoint reflector listen address")
 	tlsCert := flag.String("tls-cert", os.Getenv("AEGIS_TLS_CERT"), "TLS certificate PEM path for native wss:// / https://")
@@ -32,7 +41,8 @@ func main() {
 	redisAddr := flag.String("redis-addr", os.Getenv("AEGIS_REDIS_ADDR"), "Optional Redis host:port for distributed state")
 	flag.Parse()
 
-	secretHex := os.Getenv("AEGIS_RELAY_SECRET_HEX")
+	secretHex := strings.TrimSpace(os.Getenv("AEGIS_RELAY_SECRET_HEX"))
+	secretRaw := strings.TrimSpace(os.Getenv("AEGIS_RELAY_SECRET"))
 	var secret []byte
 	if secretHex != "" {
 		decoded, err := hex.DecodeString(secretHex)
@@ -40,12 +50,15 @@ func main() {
 			log.Fatalf("AEGIS_RELAY_SECRET_HEX must be at least 64 hex chars (32 bytes)")
 		}
 		secret = decoded
+	} else if secretRaw != "" {
+		sum := sha256.Sum256([]byte("AEGIS_RELAY_SECRET_V1:" + secretRaw))
+		secret = sum[:]
 	} else {
 		secret = make([]byte, 32)
 		if _, err := rand.Read(secret); err != nil {
 			log.Fatalf("failed to generate ephemeral HMAC secret: %v", err)
 		}
-		log.Println("WARN: generated ephemeral relay HMAC secret (set AEGIS_RELAY_SECRET_HEX for multi-instance)")
+		log.Println("WARN: generated ephemeral relay HMAC secret (set AEGIS_RELAY_SECRET_HEX or AEGIS_RELAY_SECRET for multi-instance)")
 	}
 
 	tokens, err := auth.NewTokenService(secret)

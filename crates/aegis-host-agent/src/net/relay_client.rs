@@ -142,6 +142,8 @@ pub async fn run_signaling_client(
                 let mut reflexive_candidate: Option<String> = None;
 
                 let writer = tokio::spawn(async move {
+                    let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
+                    ping_tick.tick().await;
                     loop {
                         tokio::select! {
                             Some(frame) = relay_out_rx.recv() => {
@@ -151,6 +153,11 @@ pub async fn run_signaling_client(
                             }
                             Some(txt) = signal_out_rx.recv() => {
                                 if ws_tx.send(Message::Text(txt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = ping_tick.tick() => {
+                                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
                                     break;
                                 }
                             }
