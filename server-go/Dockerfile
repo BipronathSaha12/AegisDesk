@@ -12,4 +12,4 @@ COPY --from=builder /out/aegis-relay /app/aegis-relay
 USER aegis
 EXPOSE 8080/tcp 3478/udp 3479/udp
 ENTRYPOINT ["/app/aegis-relay"]
-CMD ["-http-addr", ":8080", "-stun-addr", ":3478", "-udp-relay-addr", ":3479"]
+CMD ["-stun-addr", ":3478", "-udp-relay-addr", ":3479"]

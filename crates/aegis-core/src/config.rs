@@ -37,7 +37,7 @@ impl Default for HostConfig {
         let data_dir = default_data_dir();
         Self {
             display_name: default_hostname(),
-            signaling_url: "ws://127.0.0.1:8080/ws".to_string(),
+            signaling_url: "wss://aegisdesk-relay.onrender.com/ws".to_string(),
             direct_ws_bind: Some("0.0.0.0:9001".to_string()),
             quic_bind: "0.0.0.0:3481".to_string(),
             data_dir,
